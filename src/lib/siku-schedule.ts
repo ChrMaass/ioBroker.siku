@@ -261,13 +261,21 @@ export function decodeScheduleUpdates(packet: ParsedSikuPacket): SikuRelativeSta
 // A delayed reply to a previous edit can match the same day and period. Vary the
 // number of selectors so one such datagram cannot also confirm its own old value.
 // Only two consecutive identical six-byte snapshots authorize a full-period write.
-async function readConfirmedPeriod(target: ScheduleReadRequest, read: ReadSchedule): Promise<Buffer> {
+async function readConfirmedPeriod(
+    target: ScheduleReadRequest,
+    field: SikuScheduleField,
+    read: ReadSchedule,
+): Promise<Buffer> {
     const [day, period] = target.requestValue;
-    const otherPeriods = SIKU_SCHEDULE_PERIODS.filter(number => number !== period);
+    // Distinct companion selectors also prevent a pair of delayed replies for one
+    // field (e.g. speed) from authorizing the next change to another (e.g. hour).
+    const [a, b, c] = SIKU_SCHEDULE_PERIODS.filter(number => number !== period);
+    const companions = { speed: [a, b], endHour: [b, c], endMinute: [c, a] }[field];
+    const selectors = [target, ...companions.map(number => periodRequest(day, number))];
     let previous: Buffer | undefined;
 
     for (const count of [1, 2, 3]) {
-        const requests = [target, ...otherPeriods.slice(0, count - 1).map(number => periodRequest(day, number))];
+        const requests = selectors.slice(0, count);
         const packet = await read(requests);
         validateScheduleResponse(packet, requests);
         // Replies may be reordered. Never publish or copy a neighbouring period.
@@ -304,7 +312,7 @@ export async function writeScheduleField(
 
     const replacement = validateScheduleInteger(value, definition.field);
     const target = periodRequest(definition.dayNumber, definition.periodNumber);
-    const bytes = await readConfirmedPeriod(target, readPeriod);
+    const bytes = await readConfirmedPeriod(target, definition.field, readPeriod);
     bytes[SCHEDULE_FIELDS[definition.field].offset] = replacement;
     const response = await writePeriod({ parameter: SIKU_PARAMETER_SCHEDULE, value: bytes });
     validateScheduleResponse(response, [target]);

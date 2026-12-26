@@ -67,11 +67,13 @@ speeds (0–3), hours (0–23) and minutes (0–59). Otherwise the last complete
 
 Each edit reads the selected period twice, first alone and then with another period of the same
 day. The different response sizes prevent a single delayed UDP reply from confirming stale data.
-If the readings disagree, a third read requests three periods. The last two readings of the selected
-period must match byte for byte. Otherwise the adapter sends no write command and tries to reload
-the week. Only the edited field is replaced; ioBroker defaults and queued edits are never used as
-substitutes for the other fields. The protocol has no transaction ID, so avoid simultaneous edits
-from other apps.
+Speed, hour and minute edits use different companion periods so a delayed confirmation for one
+field cannot authorize an edit to another field of the same period. If the readings disagree,
+a third read requests three periods. The last two readings of the selected period must match
+byte for byte. Otherwise the adapter sends no write command and tries to reload the week.
+Only the edited field is replaced; ioBroker defaults and queued edits are never used as substitutes
+for the other fields. The protocol has no transaction ID and cannot distinguish all repeated
+replies to identical requests. Avoid simultaneous edits from other apps.
 
 ## Device references
 

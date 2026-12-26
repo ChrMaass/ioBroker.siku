@@ -206,13 +206,15 @@ function decodeScheduleUpdates(packet) {
     ];
   });
 }
-async function readConfirmedPeriod(target, read) {
+async function readConfirmedPeriod(target, field, read) {
   var _a;
   const [day, period] = target.requestValue;
-  const otherPeriods = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
+  const [a, b, c] = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
+  const companions = { speed: [a, b], endHour: [b, c], endMinute: [c, a] }[field];
+  const selectors = [target, ...companions.map((number) => periodRequest(day, number))];
   let previous;
   for (const count of [1, 2, 3]) {
-    const requests = [target, ...otherPeriods.slice(0, count - 1).map((number) => periodRequest(day, number))];
+    const requests = selectors.slice(0, count);
     const packet = await read(requests);
     validateScheduleResponse(packet, requests);
     const current = (_a = packet.entries.find((entry) => entry.value.subarray(0, 2).equals(target.requestValue))) == null ? void 0 : _a.value;
@@ -230,7 +232,7 @@ async function writeScheduleField(relativeId, value, readPeriod, writePeriod) {
   }
   const replacement = validateScheduleInteger(value, definition.field);
   const target = periodRequest(definition.dayNumber, definition.periodNumber);
-  const bytes = await readConfirmedPeriod(target, readPeriod);
+  const bytes = await readConfirmedPeriod(target, definition.field, readPeriod);
   bytes[SCHEDULE_FIELDS[definition.field].offset] = replacement;
   const response = await writePeriod({ parameter: import_siku_constants.SIKU_PARAMETER_SCHEDULE, value: bytes });
   validateScheduleResponse(response, [target]);
