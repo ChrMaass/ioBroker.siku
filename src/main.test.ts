@@ -1,5 +1,15 @@
 import { EventEmitter } from 'node:events';
+import { mock, type Mock } from 'node:test';
 import { expect } from 'chai';
+import { SIKU_PARAMETER_POWER, SIKU_PARAMETER_SCHEDULE, SikuFunction } from './lib/siku-constants';
+import * as network from './lib/siku-network';
+import {
+    buildPacket,
+    buildWritePayload,
+    parsePacket,
+    type ParsedSikuPacket,
+    type SikuWriteRequestEntry,
+} from './lib/siku-protocol';
 import type { SikuRuntimeDeviceConfig } from './lib/siku-runtime';
 
 interface ModuleLoader {
@@ -79,6 +89,135 @@ function createRuntimeDevice(id = '001800354353530B'): SikuRuntimeDeviceConfig {
         objectId: `devices.${id}`,
     };
 }
+
+describe('SIKU device writes', () => {
+    let adapter: {
+        runtimeDevices: Map<string, SikuRuntimeDeviceConfig>;
+        pendingScheduleWrites: Map<string, unknown>;
+        onStateChange: (id: string, state: Pick<ioBroker.State, 'val' | 'ack'>) => Promise<void>;
+        pollSingleDevice: (device: SikuRuntimeDeviceConfig, trigger: 'startup') => Promise<boolean>;
+        setStateChangedAsync: (id: string, value: ioBroker.StateValue, ack: boolean) => Promise<void>;
+        getStateAsync: (id: string) => Promise<ioBroker.State | null>;
+    };
+    let device: SikuRuntimeDeviceConfig;
+    let other: SikuRuntimeDeviceConfig;
+    let states: Map<string, ioBroker.StateValue>;
+    let read: Mock<typeof network.readDevicePacket>;
+    let write: Mock<typeof network.writeDevicePacket>;
+    let button: Mock<typeof network.sendWriteOnlyDevicePacket>;
+
+    function response(id: string, entries: SikuWriteRequestEntry[]): Promise<ParsedSikuPacket> {
+        return Promise.resolve(parsePacket(buildPacket(id, '', SikuFunction.Response, buildWritePayload(entries))));
+    }
+
+    // Stub only the UDP boundary so both the per-device and the shared network queues run normally.
+    beforeEach(() => {
+        device = createRuntimeDevice('AAAAAAAAAAAAAAAA');
+        other = createRuntimeDevice('BBBBBBBBBBBBBBBB');
+        adapter = createAdapter() as typeof adapter;
+        adapter.runtimeDevices.set(device.id, device);
+        adapter.runtimeDevices.set(other.id, other);
+
+        read = mock.method(network, 'readDevicePacket', ({ deviceId, parameters }: network.SikuReadDeviceOptions) => {
+            if (parameters[0].parameter !== SIKU_PARAMETER_SCHEDULE) {
+                return response(deviceId, [{ parameter: SIKU_PARAMETER_POWER, value: [0] }]);
+            }
+            return response(
+                deviceId,
+                parameters.map(({ parameter, requestValue }) => ({
+                    parameter,
+                    value: [...requestValue!, 1, 0, 30, 8],
+                })),
+            );
+        });
+        write = mock.method(network, 'writeDevicePacket', (options: network.SikuWriteDeviceOptions) =>
+            response(options.deviceId, options.parameters),
+        );
+        button = mock.method(network, 'sendWriteOnlyDevicePacket', () => Promise.resolve());
+
+        states = new Map();
+        adapter.getStateAsync = id =>
+            Promise.resolve({ val: states.get(id) ?? 0, ack: true, q: 0, ts: 0, lc: 0, from: 'system.adapter.siku.0' });
+        adapter.setStateChangedAsync = (id, value, ack) => {
+            if (ack) {
+                states.set(id, value);
+            }
+            return Promise.resolve();
+        };
+    });
+
+    afterEach(() => mock.reset());
+
+    function pauseNextUpdate(relativeId: string): { paused: Promise<void>; resume: () => void } {
+        const paused = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const save = adapter.setStateChangedAsync;
+        adapter.setStateChangedAsync = async (id, value, ack) => {
+            if (id === `${device.objectId}.${relativeId}`) {
+                adapter.setStateChangedAsync = save;
+                paused.resolve();
+                await resume.promise;
+            }
+            await save(id, value, ack);
+        };
+        return { paused: paused.promise, resume: resume.resolve };
+    }
+
+    function change(target: SikuRuntimeDeviceConfig, id: string, val: ioBroker.StateValue): Promise<void> {
+        return adapter.onStateChange(`siku.0.${target.objectId}.${id}`, { val, ack: false });
+    }
+
+    it('ignores control, reset and schedule commands for a disabled device before queuing any work', async () => {
+        device.enabled = false;
+        await change(device, 'control.power', true);
+        await change(device, 'control.resetFilterTimer', true);
+        const schedule = change(device, 'schedule.monday.p1.speed', 2);
+        const pending = adapter.pendingScheduleWrites.size;
+        await schedule;
+
+        expect([write.mock.callCount(), button.mock.callCount(), read.mock.callCount()]).to.deep.equal([0, 0, 0]);
+        expect(pending).to.equal(0);
+        expect(states.size).to.equal(0);
+    });
+
+    for (const [id, value] of [
+        ['control.power', true],
+        ['schedule.monday.p1.speed', 3],
+    ] as const) {
+        it(`holds only this device's queue until the poll has applied ${id}`, async () => {
+            const { paused, resume } = pauseNextUpdate(id);
+            const poll = adapter.pollSingleDevice(device, 'startup');
+            await paused;
+            const pending = change(device, id, value);
+            await change(other, 'control.power', true);
+            const sentWhilePaused = write.mock.calls.map(call => call.arguments[0].deviceId);
+            resume();
+
+            expect(await poll).to.equal(true);
+            await pending;
+            expect(states.get(`${device.objectId}.${id}`)).to.equal(value);
+            expect(states.get(`${other.objectId}.control.power`)).to.equal(true);
+            expect(sentWhilePaused).to.deep.equal([other.id]);
+        });
+    }
+
+    it('finishes applying the schedule read-back after a failed write before the next edit', async () => {
+        const speed = 'schedule.monday.p1.speed';
+        await adapter.pollSingleDevice(device, 'startup');
+        write.mock.mockImplementationOnce(() => Promise.reject(new Error('write timeout')));
+        const { paused, resume } = pauseNextUpdate(speed);
+        const failed = change(device, speed, 2);
+        await paused;
+        const pending = change(device, speed, 3);
+        await change(other, 'control.power', true);
+        const sentWhilePaused = write.mock.calls.map(call => call.arguments[0].deviceId);
+        resume();
+
+        await Promise.all([failed, pending]);
+        expect(states.get(`${device.objectId}.${speed}`)).to.equal(3);
+        expect(sentWhilePaused).to.deep.equal([device.id, other.id]);
+    });
+});
 
 describe('SIKU main lifecycle orchestration', () => {
     it('applies a busy backoff instead of scheduling an overdue RTC check at zero milliseconds', async () => {

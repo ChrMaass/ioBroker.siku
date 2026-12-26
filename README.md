@@ -134,6 +134,9 @@ guard for configuration handling, not a security boundary against malicious code
 <!-- Release script placeholder for the next version. Keep this heading at the start of a line. -->
 ### **WORK IN PROGRESS**
 
+- Ignore control, reset and weekly schedule commands for disabled devices.
+- Prevent older poll and schedule read-back results from overwriting newly confirmed changes.
+
 ### 0.2.4 (2026-09-29)
 
 - Update the runtime adapter-core dependency to 3.4.3.
