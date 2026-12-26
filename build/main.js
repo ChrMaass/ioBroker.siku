@@ -583,74 +583,54 @@ class Siku extends utils.Adapter {
    * @param trigger - Human-readable trigger source for debug logging
    */
   async pollSingleDevice(device, trigger) {
+    return this.enqueueDeviceOperation(device.id, () => this.pollAndUpdateDevice(device, trigger));
+  }
+  async pollAndUpdateDevice(device, trigger) {
     if (this.unloading) {
       return false;
     }
-    const pollStartedAt = /* @__PURE__ */ new Date();
-    const pollStartedAtIso = pollStartedAt.toISOString();
-    const pollStartedMs = Date.now();
     const prefix = device.objectId;
-    const refreshSchedule = (0, import_siku_schedule.shouldRefreshSchedule)(trigger, this.lastScheduleRefreshMs.get(device.id), Date.now());
-    const basePollParameters = Array.from(/* @__PURE__ */ new Set([...import_siku_constants.SIKU_RUNTIME_POLL_PARAMETERS, ...import_siku_state_mapping.SIKU_POLL_PARAMETERS])).map(
-      (parameter) => ({ parameter })
-    );
     if (!device.enabled) {
       await this.setStateChangedAsync(`${prefix}.info.connection`, false, true);
       return false;
     }
-    await this.setTimestampStatePair(`${prefix}.info.lastPoll`, pollStartedAtIso);
+    const pollStartedAt = /* @__PURE__ */ new Date();
+    const pollStartedAtIso = pollStartedAt.toISOString();
+    const pollStartedMs = pollStartedAt.getTime();
+    const refreshSchedule = (0, import_siku_schedule.shouldRefreshSchedule)(
+      trigger,
+      this.lastScheduleRefreshMs.get(device.id),
+      pollStartedMs
+    );
+    const basePollParameters = Array.from(/* @__PURE__ */ new Set([...import_siku_constants.SIKU_RUNTIME_POLL_PARAMETERS, ...import_siku_state_mapping.SIKU_POLL_PARAMETERS])).map(
+      (parameter) => ({ parameter })
+    );
     try {
-      const { basePacket, schedulePackets, scheduleReadError } = await this.enqueueDeviceOperation(
-        device.id,
-        async () => {
-          const basePacket2 = await this.enqueueNetworkOperation(
-            (signal) => (0, import_siku_network.readDevicePacket)({
-              host: device.host,
-              deviceId: device.id,
-              password: device.password,
-              parameters: basePollParameters,
-              signal
-            })
-          );
-          const schedulePackets2 = [];
-          let scheduleReadError2;
-          if (refreshSchedule) {
-            try {
-              schedulePackets2.push(
-                ...await (0, import_siku_schedule.readCompleteSchedulePackets)(
-                  (parameters) => this.enqueueNetworkOperation(
-                    (signal) => (0, import_siku_network.readDevicePacket)({
-                      host: device.host,
-                      deviceId: device.id,
-                      password: device.password,
-                      parameters,
-                      signal
-                    })
-                  )
-                )
-              );
-            } catch (error) {
-              scheduleReadError2 = error.message;
-            }
-          }
-          return {
-            basePacket: basePacket2,
-            schedulePackets: schedulePackets2,
-            scheduleReadError: scheduleReadError2
-          };
-        }
+      await this.setTimestampStatePair(`${prefix}.info.lastPoll`, pollStartedAtIso);
+      const basePacket = await this.enqueueNetworkOperation(
+        (signal) => (0, import_siku_network.readDevicePacket)({
+          host: device.host,
+          deviceId: device.id,
+          password: device.password,
+          parameters: basePollParameters,
+          signal
+        })
       );
+      let schedulePackets;
+      let scheduleReadError;
+      if (refreshSchedule) {
+        try {
+          schedulePackets = await this.readSchedulePackets(device);
+        } catch (error) {
+          scheduleReadError = error.message;
+        }
+      }
       const snapshot = (0, import_siku_runtime.decodePollSnapshot)(device.id, basePacket, pollStartedAt);
       const mappedResult = (0, import_siku_state_mapping.decodeMappedStateResult)(basePacket);
       await this.applyPollSnapshot(device, snapshot, pollStartedAtIso, Date.now() - pollStartedMs);
       await this.applyMappedStateUpdates(device, mappedResult.updates);
-      for (const schedulePacket of schedulePackets) {
-        await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(schedulePacket));
-      }
-      if (refreshSchedule && !scheduleReadError) {
-        const refreshedAtIso = (/* @__PURE__ */ new Date()).toISOString();
-        this.lastScheduleRefreshMs.set(device.id, Date.now());
-        await this.setTimestampStatePair(`${prefix}.diagnostics.lastScheduleRead`, refreshedAtIso);
+      if (schedulePackets) {
+        await this.applySchedulePackets(device, schedulePackets);
       }
       const decodeError = mappedResult.errors.length ? `Decode: ${mappedResult.errors.map((error) => `${error.relativeId}: ${error.message}`).join("; ")}` : "";
       const lastError = [scheduleReadError ? `Schedule read: ${scheduleReadError}` : "", decodeError].filter(Boolean).join(" | ");
@@ -1112,7 +1092,7 @@ class Siku extends utils.Adapter {
     }
     const [, deviceId, relativeId] = match;
     const device = this.runtimeDevices.get(deviceId);
-    if (!device || !import_siku_state_mapping.SIKU_WRITABLE_STATE_IDS.includes(relativeId) && !(0, import_siku_schedule.isScheduleStateId)(relativeId)) {
+    if (!(device == null ? void 0 : device.enabled) || !import_siku_state_mapping.SIKU_WRITABLE_STATE_IDS.includes(relativeId) && !(0, import_siku_schedule.isScheduleStateId)(relativeId)) {
       return void 0;
     }
     return {
@@ -1188,6 +1168,29 @@ class Siku extends utils.Adapter {
     }
     return (0, import_siku_schedule.buildScheduleWriteRequestFromSnapshot)(relativeId, value, snapshotStates);
   }
+  // Both schedule helpers run inside the caller's device operation. Re-entering the
+  // same device queue here would make the current operation wait for itself.
+  async readSchedulePackets(device) {
+    return (0, import_siku_schedule.readCompleteSchedulePackets)(
+      (parameters) => this.enqueueNetworkOperation(
+        (signal) => (0, import_siku_network.readDevicePacket)({
+          host: device.host,
+          deviceId: device.id,
+          password: device.password,
+          parameters,
+          signal
+        })
+      )
+    );
+  }
+  async applySchedulePackets(device, packets) {
+    for (const packet of packets) {
+      await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(packet));
+    }
+    const refreshedAt = /* @__PURE__ */ new Date();
+    this.lastScheduleRefreshMs.set(device.id, refreshedAt.getTime());
+    await this.setTimestampStatePair(`${device.objectId}.diagnostics.lastScheduleRead`, refreshedAt.toISOString());
+  }
   /**
    * Re-reads the weekly schedule after a failed write so unacknowledged UI values
    * cannot leak into a later full-period write.
@@ -1199,28 +1202,10 @@ class Siku extends utils.Adapter {
       return;
     }
     try {
-      const packets = await this.enqueueDeviceOperation(
-        device.id,
-        async () => (0, import_siku_schedule.readCompleteSchedulePackets)(
-          (parameters) => this.enqueueNetworkOperation(
-            (signal) => (0, import_siku_network.readDevicePacket)({
-              host: device.host,
-              deviceId: device.id,
-              password: device.password,
-              parameters,
-              signal
-            })
-          )
-        )
-      );
-      for (const packet of packets) {
-        await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(packet));
-      }
-      this.lastScheduleRefreshMs.set(device.id, Date.now());
-      await this.setTimestampStatePair(
-        `${device.objectId}.diagnostics.lastScheduleRead`,
-        (/* @__PURE__ */ new Date()).toISOString()
-      );
+      await this.enqueueDeviceOperation(device.id, async () => {
+        const packets = await this.readSchedulePackets(device);
+        await this.applySchedulePackets(device, packets);
+      });
     } catch (error) {
       this.log.debug(
         `Schedule resync after failed write also failed for ${device.id}: ${error.message}`
