@@ -19,6 +19,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var siku_time_exports = {};
 __export(siku_time_exports, {
   calculateClockDriftSeconds: () => calculateClockDriftSeconds,
+  clockDifferenceMs: () => clockDifferenceMs,
   decodeRtcDate: () => decodeRtcDate,
   decodeRtcSnapshot: () => decodeRtcSnapshot,
   encodeRtcCalendar: () => encodeRtcCalendar,
@@ -65,8 +66,7 @@ function decodeRtcDate(timeValue, calendarValue) {
   ensureRange(weekday, 1, 7, "RTC weekday");
   ensureRange(month, 1, 12, "RTC month");
   ensureRange(year, 0, 99, "RTC year");
-  const date = new Date(2e3, month - 1, day, hours, minutes, seconds, 0);
-  date.setFullYear(2e3 + year);
+  const date = new Date(2e3 + year, month - 1, day, hours, minutes, seconds, 0);
   if (date.getFullYear() !== 2e3 + year || date.getMonth() !== month - 1 || date.getDate() !== day || date.getHours() !== hours || date.getMinutes() !== minutes || date.getSeconds() !== seconds) {
     throw new Error("RTC date payload does not represent a valid calendar date");
   }
@@ -87,12 +87,17 @@ function decodeRtcSnapshot(packet) {
     calendarValue: Buffer.from(calendarEntry.value)
   };
 }
+function clockDifferenceMs(deviceDate, referenceDate) {
+  const localMs = (date) => date.getTime() - date.getTimezoneOffset() * 6e4;
+  return localMs(referenceDate) - localMs(deviceDate);
+}
 function calculateClockDriftSeconds(deviceDate, referenceDate) {
-  return Math.round((referenceDate.getTime() - deviceDate.getTime()) / 1e3);
+  return Math.round(clockDifferenceMs(deviceDate, referenceDate) / 1e3);
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   calculateClockDriftSeconds,
+  clockDifferenceMs,
   decodeRtcDate,
   decodeRtcSnapshot,
   encodeRtcCalendar,

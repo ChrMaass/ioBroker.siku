@@ -42,7 +42,7 @@ class Siku extends utils.Adapter {
   runtimeDevices = /* @__PURE__ */ new Map();
   operationCoordinator = new import_siku_operation_queue.SikuOperationCoordinator();
   lastScheduleRefreshMs = /* @__PURE__ */ new Map();
-  pendingScheduleWrites = /* @__PURE__ */ new Map();
+  scheduleWriter = new import_siku_schedule.SikuScheduleWriter();
   unavailablePasswordDeviceIds = /* @__PURE__ */ new Set();
   shutdownController = new AbortController();
   runtimePasswordRegistry = {};
@@ -157,11 +157,8 @@ class Siku extends utils.Adapter {
       return;
     }
     const { device, relativeId, fullStateId } = resolved;
-    if ((0, import_siku_schedule.isScheduleStateId)(relativeId)) {
-      this.registerPendingScheduleWrite(device.id, relativeId, state.val);
-    }
     try {
-      await this.executeStateWrite(device, relativeId, fullStateId, state.val);
+      await this.executeStateWrite(device, relativeId, state.val);
       this.log.info(`Write successful: ${device.id} -> ${relativeId} = ${JSON.stringify(state.val)}`);
     } catch (error) {
       const message = error.message;
@@ -183,64 +180,46 @@ class Siku extends utils.Adapter {
       }
     }
   }
-  async executeStateWrite(device, relativeId, fullStateId, value) {
-    const scheduleState = (0, import_siku_schedule.isScheduleStateId)(relativeId);
-    let operationStarted = false;
-    try {
-      await this.enqueueDeviceOperation(device.id, async () => {
-        var _a;
-        operationStarted = true;
-        try {
-          const request = scheduleState ? await this.buildScheduleWriteRequestForState(device.id, fullStateId, relativeId, value) : (0, import_siku_state_mapping.buildWriteRequestForState)(relativeId, value);
-          const writeDefinition = scheduleState ? void 0 : (_a = (0, import_siku_state_mapping.getWritableStateDefinition)(relativeId)) == null ? void 0 : _a.write;
-          let responsePacket;
-          if ((writeDefinition == null ? void 0 : writeDefinition.function) === import_siku_constants.SikuFunction.Write) {
-            await this.enqueueNetworkOperation(
-              (signal) => (0, import_siku_network.sendWriteOnlyDevicePacket)({
-                host: device.host,
-                deviceId: device.id,
-                password: device.password,
-                parameters: [request],
-                signal
-              })
-            );
-            if (writeDefinition.verificationParameter === void 0) {
-              throw new Error(`W-only state ${relativeId} has no verification parameter`);
-            }
-            responsePacket = await this.enqueueNetworkOperation(
-              (signal) => (0, import_siku_network.readDevicePacket)({
-                host: device.host,
-                deviceId: device.id,
-                password: device.password,
-                parameters: [{ parameter: writeDefinition.verificationParameter }],
-                signal
-              })
-            );
-          } else {
-            responsePacket = await this.enqueueNetworkOperation(
-              (signal) => (0, import_siku_network.writeDevicePacket)({
-                host: device.host,
-                deviceId: device.id,
-                password: device.password,
-                parameters: [request],
-                signal
-              })
-            );
+  async executeStateWrite(device, relativeId, value) {
+    await this.enqueueDeviceOperation(device.id, async () => {
+      var _a;
+      const target = { host: device.host, deviceId: device.id, password: device.password };
+      if ((0, import_siku_schedule.isScheduleStateId)(relativeId)) {
+        const updates = await this.scheduleWriter.writeField(
+          device.id,
+          relativeId,
+          value,
+          (parameters) => this.enqueueNetworkOperation((signal) => (0, import_siku_network.readDevicePacket)({ ...target, parameters, signal })),
+          // A lost echo is ambiguous. Never replay a full period from an aging snapshot.
+          (request) => this.enqueueNetworkOperation(
+            (signal) => (0, import_siku_network.writeDevicePacket)({ ...target, parameters: [request], retryDelaysMs: [0], signal })
+          )
+        );
+        await this.applyMappedStateUpdates(device, updates);
+      } else {
+        const request = (0, import_siku_state_mapping.buildWriteRequestForState)(relativeId, value);
+        const writeDefinition = (_a = (0, import_siku_state_mapping.getWritableStateDefinition)(relativeId)) == null ? void 0 : _a.write;
+        let responsePacket;
+        if ((writeDefinition == null ? void 0 : writeDefinition.function) === import_siku_constants.SikuFunction.Write) {
+          await this.enqueueNetworkOperation(
+            (signal) => (0, import_siku_network.sendWriteOnlyDevicePacket)({ ...target, parameters: [request], signal })
+          );
+          const parameter = writeDefinition.verificationParameter;
+          if (parameter === void 0) {
+            throw new Error(`W-only state ${relativeId} has no verification parameter`);
           }
-          await this.applyMappedStateUpdates(device, (0, import_siku_state_mapping.decodeMappedStateResult)(responsePacket).updates);
-          await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(responsePacket));
-          await this.setStateChangedAsync(`${device.objectId}.diagnostics.lastError`, "", true);
-        } finally {
-          if (scheduleState) {
-            this.releasePendingScheduleWrite(device.id, relativeId, value);
-          }
+          responsePacket = await this.enqueueNetworkOperation(
+            (signal) => (0, import_siku_network.readDevicePacket)({ ...target, parameters: [{ parameter }], signal })
+          );
+        } else {
+          responsePacket = await this.enqueueNetworkOperation(
+            (signal) => (0, import_siku_network.writeDevicePacket)({ ...target, parameters: [request], signal })
+          );
         }
-      });
-    } finally {
-      if (scheduleState && !operationStarted) {
-        this.releasePendingScheduleWrite(device.id, relativeId, value);
+        await this.applyMappedStateUpdates(device, (0, import_siku_state_mapping.decodeMappedStateResult)(responsePacket).updates);
       }
-    }
+      await this.setStateChangedAsync(`${device.objectId}.diagnostics.lastError`, "", true);
+    });
   }
   /**
    * Performs a network discovery using UDP broadcast, updates matching runtime devices
@@ -426,7 +405,6 @@ class Siku extends utils.Adapter {
     });
     this.runtimeDevices.clear();
     this.lastScheduleRefreshMs.clear();
-    this.pendingScheduleWrites.clear();
     const passwordRegistry = this.getConfiguredPasswordRegistry();
     for (const [index, configuredDevice] of ((_a = this.config.devices) != null ? _a : []).entries()) {
       try {
@@ -583,74 +561,54 @@ class Siku extends utils.Adapter {
    * @param trigger - Human-readable trigger source for debug logging
    */
   async pollSingleDevice(device, trigger) {
+    return this.enqueueDeviceOperation(device.id, () => this.pollAndUpdateDevice(device, trigger));
+  }
+  async pollAndUpdateDevice(device, trigger) {
     if (this.unloading) {
       return false;
     }
-    const pollStartedAt = /* @__PURE__ */ new Date();
-    const pollStartedAtIso = pollStartedAt.toISOString();
-    const pollStartedMs = Date.now();
     const prefix = device.objectId;
-    const refreshSchedule = (0, import_siku_schedule.shouldRefreshSchedule)(trigger, this.lastScheduleRefreshMs.get(device.id), Date.now());
-    const basePollParameters = Array.from(/* @__PURE__ */ new Set([...import_siku_constants.SIKU_RUNTIME_POLL_PARAMETERS, ...import_siku_state_mapping.SIKU_POLL_PARAMETERS])).map(
-      (parameter) => ({ parameter })
-    );
     if (!device.enabled) {
       await this.setStateChangedAsync(`${prefix}.info.connection`, false, true);
       return false;
     }
-    await this.setTimestampStatePair(`${prefix}.info.lastPoll`, pollStartedAtIso);
+    const pollStartedAt = /* @__PURE__ */ new Date();
+    const pollStartedAtIso = pollStartedAt.toISOString();
+    const pollStartedMs = pollStartedAt.getTime();
+    const refreshSchedule = (0, import_siku_schedule.shouldRefreshSchedule)(
+      trigger,
+      this.lastScheduleRefreshMs.get(device.id),
+      pollStartedMs
+    );
+    const basePollParameters = Array.from(/* @__PURE__ */ new Set([...import_siku_constants.SIKU_RUNTIME_POLL_PARAMETERS, ...import_siku_state_mapping.SIKU_POLL_PARAMETERS])).map(
+      (parameter) => ({ parameter })
+    );
     try {
-      const { basePacket, schedulePackets, scheduleReadError } = await this.enqueueDeviceOperation(
-        device.id,
-        async () => {
-          const basePacket2 = await this.enqueueNetworkOperation(
-            (signal) => (0, import_siku_network.readDevicePacket)({
-              host: device.host,
-              deviceId: device.id,
-              password: device.password,
-              parameters: basePollParameters,
-              signal
-            })
-          );
-          const schedulePackets2 = [];
-          let scheduleReadError2;
-          if (refreshSchedule) {
-            try {
-              schedulePackets2.push(
-                ...await (0, import_siku_schedule.readCompleteSchedulePackets)(
-                  (parameters) => this.enqueueNetworkOperation(
-                    (signal) => (0, import_siku_network.readDevicePacket)({
-                      host: device.host,
-                      deviceId: device.id,
-                      password: device.password,
-                      parameters,
-                      signal
-                    })
-                  )
-                )
-              );
-            } catch (error) {
-              scheduleReadError2 = error.message;
-            }
-          }
-          return {
-            basePacket: basePacket2,
-            schedulePackets: schedulePackets2,
-            scheduleReadError: scheduleReadError2
-          };
-        }
+      await this.setTimestampStatePair(`${prefix}.info.lastPoll`, pollStartedAtIso);
+      const basePacket = await this.enqueueNetworkOperation(
+        (signal) => (0, import_siku_network.readDevicePacket)({
+          host: device.host,
+          deviceId: device.id,
+          password: device.password,
+          parameters: basePollParameters,
+          signal
+        })
       );
+      let schedulePackets;
+      let scheduleReadError;
+      if (refreshSchedule) {
+        try {
+          schedulePackets = await this.readSchedulePackets(device);
+        } catch (error) {
+          scheduleReadError = error.message;
+        }
+      }
       const snapshot = (0, import_siku_runtime.decodePollSnapshot)(device.id, basePacket, pollStartedAt);
       const mappedResult = (0, import_siku_state_mapping.decodeMappedStateResult)(basePacket);
       await this.applyPollSnapshot(device, snapshot, pollStartedAtIso, Date.now() - pollStartedMs);
       await this.applyMappedStateUpdates(device, mappedResult.updates);
-      for (const schedulePacket of schedulePackets) {
-        await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(schedulePacket));
-      }
-      if (refreshSchedule && !scheduleReadError) {
-        const refreshedAtIso = (/* @__PURE__ */ new Date()).toISOString();
-        this.lastScheduleRefreshMs.set(device.id, Date.now());
-        await this.setTimestampStatePair(`${prefix}.diagnostics.lastScheduleRead`, refreshedAtIso);
+      if (schedulePackets) {
+        await this.applySchedulePackets(device, schedulePackets);
       }
       const decodeError = mappedResult.errors.length ? `Decode: ${mappedResult.errors.map((error) => `${error.relativeId}: ${error.message}`).join("; ")}` : "";
       const lastError = [scheduleReadError ? `Schedule read: ${scheduleReadError}` : "", decodeError].filter(Boolean).join(" | ");
@@ -822,20 +780,10 @@ class Siku extends utils.Adapter {
           syncedAt: null
         };
       }
-      const syncDate = /* @__PURE__ */ new Date();
-      await this.enqueueDeviceOperation(
+      const syncDate = await this.enqueueDeviceOperation(
         device.id,
         async () => this.enqueueNetworkOperation(
-          (signal) => (0, import_siku_network.writeDevicePacket)({
-            host: device.host,
-            deviceId: device.id,
-            password: device.password,
-            parameters: [
-              { parameter: import_siku_constants.SIKU_PARAMETER_RTC_TIME, value: (0, import_siku_time.encodeRtcTime)(syncDate) },
-              { parameter: import_siku_constants.SIKU_PARAMETER_RTC_CALENDAR, value: (0, import_siku_time.encodeRtcCalendar)(syncDate) }
-            ],
-            signal
-          })
+          (signal) => (0, import_siku_network.synchronizeRtc)({ host: device.host, deviceId: device.id, password: device.password, signal })
         )
       );
       const syncedAtIso = syncDate.toISOString();
@@ -1112,7 +1060,7 @@ class Siku extends utils.Adapter {
     }
     const [, deviceId, relativeId] = match;
     const device = this.runtimeDevices.get(deviceId);
-    if (!device || !import_siku_state_mapping.SIKU_WRITABLE_STATE_IDS.includes(relativeId) && !(0, import_siku_schedule.isScheduleStateId)(relativeId)) {
+    if (!(device == null ? void 0 : device.enabled) || !import_siku_state_mapping.SIKU_WRITABLE_STATE_IDS.includes(relativeId) && !(0, import_siku_schedule.isScheduleStateId)(relativeId)) {
       return void 0;
     }
     return {
@@ -1121,76 +1069,32 @@ class Siku extends utils.Adapter {
       fullStateId: `${this.namespace}.${relativeNamespaceId}`
     };
   }
-  /**
-   * Tracks a schedule value only while its state-change event is queued or in flight.
-   * This lets adjacent UI edits be coalesced without trusting stale unacknowledged states.
-   *
-   * @param deviceId - Device queue key
-   * @param relativeId - Relative schedule state id
-   * @param value - Latest user-provided value
-   */
-  registerPendingScheduleWrite(deviceId, relativeId, value) {
-    var _a;
-    const deviceWrites = (_a = this.pendingScheduleWrites.get(deviceId)) != null ? _a : /* @__PURE__ */ new Map();
-    deviceWrites.set(relativeId, value);
-    this.pendingScheduleWrites.set(deviceId, deviceWrites);
+  // Both schedule helpers run inside the caller's device operation. Re-entering the
+  // same device queue here would make the current operation wait for itself.
+  async readSchedulePackets(device) {
+    return this.scheduleWriter.readWeek(
+      device.id,
+      (parameters) => this.enqueueNetworkOperation(
+        (signal) => (0, import_siku_network.readDevicePacket)({
+          host: device.host,
+          deviceId: device.id,
+          password: device.password,
+          parameters,
+          signal
+        })
+      )
+    );
   }
-  getPendingScheduleWrite(deviceId, relativeId) {
-    var _a;
-    return (_a = this.pendingScheduleWrites.get(deviceId)) == null ? void 0 : _a.get(relativeId);
-  }
-  /**
-   * Removes only the completed generation of a pending write. A newer write to the
-   * same state may already be queued and must remain visible to the next operation.
-   *
-   * @param deviceId - Device queue key
-   * @param relativeId - Relative schedule state id
-   * @param completedValue - Value belonging to the completed queue operation
-   */
-  releasePendingScheduleWrite(deviceId, relativeId, completedValue) {
-    const deviceWrites = this.pendingScheduleWrites.get(deviceId);
-    if (!deviceWrites || !Object.is(deviceWrites.get(relativeId), completedValue)) {
-      return;
+  async applySchedulePackets(device, packets) {
+    for (const packet of packets) {
+      await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(packet));
     }
-    deviceWrites.delete(relativeId);
-    if (deviceWrites.size === 0) {
-      this.pendingScheduleWrites.delete(deviceId);
-    }
+    const refreshedAt = /* @__PURE__ */ new Date();
+    this.lastScheduleRefreshMs.set(device.id, refreshedAt.getTime());
+    await this.setTimestampStatePair(`${device.objectId}.diagnostics.lastScheduleRead`, refreshedAt.toISOString());
   }
   /**
-   * Builds a complete schedule write request by combining the changed state with the
-   * current sibling states of the same weekday/period snapshot.
-   *
-   * @param deviceId - Device id used to correlate actively pending UI writes
-   * @param fullStateId - Full ioBroker id of the changed state
-   * @param relativeId - Relative schedule state id
-   * @param value - New user-provided value
-   */
-  async buildScheduleWriteRequestForState(deviceId, fullStateId, relativeId, value) {
-    const snapshotStates = [];
-    const namespacePrefix = `${this.namespace}.`;
-    const relativeNamespaceId = fullStateId.startsWith(namespacePrefix) ? fullStateId.slice(namespacePrefix.length) : fullStateId;
-    for (const snapshotRelativeId of (0, import_siku_schedule.getScheduleSnapshotStateIds)(relativeId)) {
-      const snapshotStateId = relativeNamespaceId.replace(relativeId, snapshotRelativeId);
-      const state = await this.getStateAsync(snapshotStateId);
-      if ((state == null ? void 0 : state.val) === void 0 || state.val === null) {
-        throw new Error(
-          `Schedule write aborted: snapshot state "${this.namespace}.${snapshotStateId}" is missing or has no value.`
-        );
-      }
-      const pendingValue = this.getPendingScheduleWrite(deviceId, snapshotRelativeId);
-      snapshotStates.push({
-        relativeId: snapshotRelativeId,
-        value: pendingValue != null ? pendingValue : state.val,
-        acknowledged: state.ack,
-        pending: pendingValue !== void 0
-      });
-    }
-    return (0, import_siku_schedule.buildScheduleWriteRequestFromSnapshot)(relativeId, value, snapshotStates);
-  }
-  /**
-   * Re-reads the weekly schedule after a failed write so unacknowledged UI values
-   * cannot leak into a later full-period write.
+   * Restore the displayed week from hardware after a failed write.
    *
    * @param device - Device whose schedule should be restored from hardware
    */
@@ -1199,28 +1103,10 @@ class Siku extends utils.Adapter {
       return;
     }
     try {
-      const packets = await this.enqueueDeviceOperation(
-        device.id,
-        async () => (0, import_siku_schedule.readCompleteSchedulePackets)(
-          (parameters) => this.enqueueNetworkOperation(
-            (signal) => (0, import_siku_network.readDevicePacket)({
-              host: device.host,
-              deviceId: device.id,
-              password: device.password,
-              parameters,
-              signal
-            })
-          )
-        )
-      );
-      for (const packet of packets) {
-        await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(packet));
-      }
-      this.lastScheduleRefreshMs.set(device.id, Date.now());
-      await this.setTimestampStatePair(
-        `${device.objectId}.diagnostics.lastScheduleRead`,
-        (/* @__PURE__ */ new Date()).toISOString()
-      );
+      await this.enqueueDeviceOperation(device.id, async () => {
+        const packets = await this.readSchedulePackets(device);
+        await this.applySchedulePackets(device, packets);
+      });
     } catch (error) {
       this.log.debug(
         `Schedule resync after failed write also failed for ${device.id}: ${error.message}`
