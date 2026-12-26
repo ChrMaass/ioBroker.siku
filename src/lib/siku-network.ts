@@ -252,7 +252,9 @@ async function bindRequestSocket(localPort: number): Promise<dgram.Socket> {
 
 interface SikuResponseWindow {
     accept(message: Buffer, remoteInfo: dgram.RemoteInfo): ParsedSikuPacket | undefined;
+    parseSingle(message: Buffer): ParsedSikuPacket;
     readonly discardSummary: string;
+    readonly incompleteEcho?: ParsedSikuPacket;
 }
 
 async function requestOnce(
@@ -295,11 +297,17 @@ async function requestOnce(
         // The receive window ends with a match or our own timeout. Socket errors and
         // aborts go directly to fail(), preserving the original error and its code.
         const finish = (result: ParsedSikuPacket | Error): void => {
-            if (result instanceof Error) {
-                result.message += responseWindow.discardSummary;
-                fail(result);
-            } else if (cleanup()) {
+            if (!cleanup()) {
+                return;
+            }
+            if (!(result instanceof Error)) {
                 resolve(result);
+            } else if (responseWindow.incompleteEcho) {
+                // Hand the correlated echo to normal write validation instead of resending.
+                resolve(responseWindow.incompleteEcho);
+            } else {
+                result.message += responseWindow.discardSummary;
+                reject(result);
             }
         };
 
@@ -408,9 +416,6 @@ function parseCorrelatedResponse(
     // unsupported markers, without relying on the order in which the device replies.
     const remaining = new Map(expectedCounts);
     for (const { parameter, value, unsupported } of packet.entries) {
-        if (!unsupported && value.length === 0) {
-            throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, '0')} from ${host}`);
-        }
         if (!unsupported && parameter === SIKU_PARAMETER_DEVICE_ID) {
             validateResponseDeviceId(value, expectedDeviceId, host);
         }
@@ -436,15 +441,33 @@ function parseCorrelatedResponse(
 function createResponseWindow(
     host: string,
     port: number,
+    operation: SikuFunction.Read | SikuFunction.ReadWrite,
     parseResponse: (message: Buffer) => ParsedSikuPacket,
 ): SikuResponseWindow {
     // Keep bounded diagnostics across attempts, even if a later attempt is silent.
     let discarded = 0;
     let lastRejection: string | undefined;
+    let incompleteEcho: ParsedSikuPacket | undefined;
     const discard = (reason: string): undefined => {
         discarded++;
         lastRejection = reason;
         return undefined;
+    };
+    const parse = (message: Buffer, canWait: boolean): ParsedSikuPacket => {
+        const packet = parseResponse(message);
+        const empty = packet.entries.find(entry => !entry.unsupported && entry.value.length === 0);
+        if (!empty) {
+            return packet;
+        }
+        // Only a fully correlated echo may suppress a retry. A later complete
+        // response in the same window still wins over an empty one.
+        if (operation === SikuFunction.ReadWrite) {
+            if (!canWait) {
+                return packet;
+            }
+            incompleteEcho = packet;
+        }
+        throw new Error(`Empty value for parameter 0x${empty.parameter.toString(16).padStart(4, '0')} from ${host}`);
     };
     return {
         accept(message, remoteInfo) {
@@ -452,10 +475,16 @@ function createResponseWindow(
                 return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
             }
             try {
-                return parseResponse(message);
+                return parse(message, true);
             } catch (error) {
                 return discard(error instanceof Error ? error.message : String(error));
             }
+        },
+        parseSingle(message) {
+            return parse(message, false);
+        },
+        get incompleteEcho() {
+            return incompleteEcho;
         },
         get discardSummary() {
             return lastRejection ? `; discarded ${discarded} response(s), last: ${lastRejection}` : '';
@@ -464,21 +493,24 @@ function createResponseWindow(
 }
 
 async function executeRequestWithRetries(
-    host: string,
-    port: number,
+    options: SikuReadDeviceOptions | SikuWriteDeviceOptions,
+    operation: SikuFunction.Read | SikuFunction.ReadWrite,
     payload: Buffer,
-    timeoutMs: number,
-    localPort: number,
-    retryDelaysMs: readonly number[],
-    expectedDeviceId: string,
-    expectedParameters: readonly number[],
-    signal: AbortSignal | undefined,
     dependencies: SikuNetworkDependencies,
 ): Promise<ParsedSikuPacket> {
-    const expectedCounts = getParameterCounts(expectedParameters);
-    const parseResponse = (message: Buffer): ParsedSikuPacket =>
-        parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
-    const responseWindow = createResponseWindow(host, port, parseResponse);
+    const {
+        host,
+        port = SIKU_DEFAULT_PORT,
+        localPort = port,
+        timeoutMs = SIKU_REQUEST_TIMEOUT_MS,
+        retryDelaysMs = SIKU_REQUEST_RETRY_DELAYS_MS,
+        deviceId,
+        signal,
+    } = options;
+    const expectedCounts = getParameterCounts(options.parameters.map(entry => entry.parameter));
+    const responseWindow = createResponseWindow(host, port, operation, message =>
+        parseCorrelatedResponse(message, host, deviceId, expectedCounts),
+    );
     let lastError: Error | undefined;
 
     for (const retryDelay of retryDelaysMs) {
@@ -490,7 +522,8 @@ async function executeRequestWithRetries(
 
             if (dependencies.requestOnce) {
                 // A single-response transport has no open socket to continue listening on.
-                return parseResponse(await dependencies.requestOnce(host, port, payload, timeoutMs, localPort, signal));
+                const message = await dependencies.requestOnce(host, port, payload, timeoutMs, localPort, signal);
+                return responseWindow.parseSingle(message);
             }
             return await requestOnce(
                 host,
@@ -503,7 +536,7 @@ async function executeRequestWithRetries(
                 signal,
             );
         } catch (error) {
-            if (isAbortError(error)) {
+            if (isAbortError(error) || responseWindow.incompleteEcho) {
                 throw error;
             }
             lastError = error instanceof Error ? error : new Error(String(error));
@@ -624,18 +657,7 @@ export async function readDevicePacket(
 ): Promise<ParsedSikuPacket> {
     const payload = buildReadPacket(options.deviceId, options.password, options.parameters);
 
-    return executeRequestWithRetries(
-        options.host,
-        options.port ?? SIKU_DEFAULT_PORT,
-        payload,
-        options.timeoutMs ?? SIKU_REQUEST_TIMEOUT_MS,
-        options.localPort ?? options.port ?? SIKU_DEFAULT_PORT,
-        options.retryDelaysMs ?? SIKU_REQUEST_RETRY_DELAYS_MS,
-        options.deviceId,
-        options.parameters.map(parameter => parameter.parameter),
-        options.signal,
-        dependencies,
-    );
+    return executeRequestWithRetries(options, SikuFunction.Read, payload, dependencies);
 }
 
 /**
@@ -650,18 +672,7 @@ export async function writeDevicePacket(
 ): Promise<ParsedSikuPacket> {
     const payload = buildWritePacket(options.deviceId, options.password, SikuFunction.ReadWrite, options.parameters);
 
-    const packet = await executeRequestWithRetries(
-        options.host,
-        options.port ?? SIKU_DEFAULT_PORT,
-        payload,
-        options.timeoutMs ?? SIKU_REQUEST_TIMEOUT_MS,
-        options.localPort ?? options.port ?? SIKU_DEFAULT_PORT,
-        options.retryDelaysMs ?? SIKU_REQUEST_RETRY_DELAYS_MS,
-        options.deviceId,
-        options.parameters.map(parameter => parameter.parameter),
-        options.signal,
-        dependencies,
-    );
+    const packet = await executeRequestWithRetries(options, SikuFunction.ReadWrite, payload, dependencies);
 
     validateWriteEcho(packet, options.parameters, options.host);
     return packet;

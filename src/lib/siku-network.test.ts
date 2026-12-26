@@ -261,6 +261,61 @@ describe('SIKU unicast receive window', () => {
         expect(socket.closed).to.equal(true);
     });
 
+    it('allows a complete write echo to follow an empty one within the same window', async () => {
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([0xfe, 0, 1]), remote);
+            socket.emit('message', response([1, 1]), remote);
+        });
+        const packet = await writeDevicePacket(
+            { ...target, parameters: [{ parameter: 1, value: [1] }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+        expect(packet.entries[0].value[0]).to.equal(1);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('reports an empty but correlated write echo at the deadline without resending', async () => {
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        try {
+            const socket = new FakeUdpSocket(4000, socket => socket.emit('message', response([0xfe, 0, 1]), remote));
+            const result = rejects(
+                writeDevicePacket(
+                    { ...target, timeoutMs: 100, retryDelaysMs: [0, 0], parameters: [{ parameter: 1, value: [1] }] },
+                    { bindRequestSocket: () => Promise.resolve(socket) },
+                ),
+                /Write response mismatch for parameter 0x0001/,
+            );
+            await clock.tickAsync(99);
+            expect(socket.closed).to.equal(false);
+            await Promise.all([clock.tickAsync(101), result]);
+            expect(socket.sentPackets).to.have.lengthOf(1);
+            expect(socket.closed).to.equal(true);
+            expect(clock.countTimers()).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it('does not suppress the next attempt for an empty value in an unrelated poll', async () => {
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        try {
+            const first = new FakeUdpSocket(4000, socket =>
+                socket.emit('message', response([0xfe, 0, 1, 2, 3]), remote),
+            );
+            const second = new FakeUdpSocket(4000, socket => socket.emit('message', response([1, 1]), remote));
+            const request = writeDevicePacket(
+                { ...target, timeoutMs: 100, retryDelaysMs: [0, 0], parameters: [{ parameter: 1, value: [1] }] },
+                { bindRequestSocket: () => Promise.resolve(first.closed ? second : first) },
+            );
+            await Promise.all([clock.tickAsync(100), request]);
+            expect(first.sentPackets).to.have.lengthOf(1);
+            expect(second.sentPackets).to.have.lengthOf(1);
+            expect(clock.countTimers()).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
     it('keeps the original deadline and the rejection reason even when the next attempt is silent', async () => {
         const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
         try {
