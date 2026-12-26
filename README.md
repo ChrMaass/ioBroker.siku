@@ -78,9 +78,13 @@ in the other fields.
 After a confirmed write, the adapter remembers the six bytes for that device and period until
 restart. If a later edit reads a different value, the adapter **cancels the edit**, checks all
 four periods of that day and tries to reload the week. If the day confirms an external change,
-the adapter accepts it as the new reference for the next command. Check the refreshed schedule
-and submit a new edit if needed. No cancelled edit is replayed. The protocol has no transaction
-ID or atomic field updates, so avoid simultaneous edits from other apps.
+the adapter accepts it as the new reference for the next command.
+
+If a write has no valid echo, the device may still have applied it. The next edit of that
+period needs an additional matching read of the entire day, even after a successful weekly
+reload. Check the refreshed schedule and submit a new edit if needed. No cancelled edit is
+replayed. The protocol has no transaction ID or atomic field updates, so avoid simultaneous
+edits from other apps.
 
 ## Device references
 

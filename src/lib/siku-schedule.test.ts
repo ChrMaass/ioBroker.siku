@@ -252,7 +252,7 @@ describe('SIKU schedule helpers', () => {
         await writer.writeField(deviceId, state, 1, read, echo);
     });
 
-    it('never promotes a mismatched write echo to the confirmed period', async () => {
+    it('requires an independent day after an invalid echo, even if a previous day check failed', async () => {
         const writer = new SikuScheduleWriter();
         const state = 'schedule.monday.p1.speed';
         await rejects(
@@ -265,7 +265,25 @@ describe('SIKU schedule helpers', () => {
             ),
             /echo mismatch/,
         );
-        await writer.writeField(deviceId, state, 2, parameters => Promise.resolve(scheduleResponse(parameters)), echo);
+        const reads: number[] = [];
+        let dropDay = true;
+        const read = (
+            parameters: ReturnType<typeof buildScheduleReadRequests>,
+        ): Promise<ReturnType<typeof parsePacket>> => {
+            reads.push(parameters.length);
+            if (dropDay && parameters.length === 4) {
+                return Promise.reject(new Error('day timeout'));
+            }
+            return Promise.resolve(scheduleResponse(parameters));
+        };
+        await rejects(
+            writer.writeField(deviceId, state, 2, read, () => fail('unexpected write')),
+            /day timeout/,
+        );
+        dropDay = false;
+        await writer.writeField(deviceId, state, 3, read, echo);
+        await writer.writeField(deviceId, state, 2, read, echo);
+        expect(reads).to.deep.equal([1, 2, 4, 1, 2, 4, 1, 2]);
     });
 
     it('exposes schedule state metadata for subscriptions and period selection', () => {
