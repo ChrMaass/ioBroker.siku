@@ -20,6 +20,7 @@ var siku_schedule_exports = {};
 __export(siku_schedule_exports, {
   SIKU_SCHEDULE_STATE_DEFINITIONS: () => SIKU_SCHEDULE_STATE_DEFINITIONS,
   SIKU_SCHEDULE_WRITABLE_STATE_IDS: () => SIKU_SCHEDULE_WRITABLE_STATE_IDS,
+  SikuScheduleWriter: () => SikuScheduleWriter,
   buildScheduleReadRequestChunks: () => buildScheduleReadRequestChunks,
   buildScheduleReadRequests: () => buildScheduleReadRequests,
   decodeScheduleUpdates: () => decodeScheduleUpdates,
@@ -28,8 +29,7 @@ __export(siku_schedule_exports, {
   getScheduleStateDefinitions: () => getScheduleStateDefinitions,
   isScheduleStateId: () => isScheduleStateId,
   readCompleteSchedulePackets: () => readCompleteSchedulePackets,
-  shouldRefreshSchedule: () => shouldRefreshSchedule,
-  writeScheduleField: () => writeScheduleField
+  shouldRefreshSchedule: () => shouldRefreshSchedule
 });
 module.exports = __toCommonJS(siku_schedule_exports);
 var import_siku_constants = require("./siku-constants");
@@ -206,42 +206,68 @@ function decodeScheduleUpdates(packet) {
     ];
   });
 }
+async function readTargetPeriod(requests, read) {
+  const packet = await read(requests);
+  validateScheduleResponse(packet, requests);
+  const target = requests[0].requestValue;
+  return packet.entries.find((entry) => entry.value.subarray(0, 2).equals(target)).value;
+}
 async function readConfirmedPeriod(target, field, read) {
-  var _a;
   const [day, period] = target.requestValue;
   const [a, b, c] = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
   const companions = { speed: [a, b], endHour: [b, c], endMinute: [c, a] }[field];
   const selectors = [target, ...companions.map((number) => periodRequest(day, number))];
   let previous;
   for (const count of [1, 2, 3]) {
-    const requests = selectors.slice(0, count);
-    const packet = await read(requests);
-    validateScheduleResponse(packet, requests);
-    const current = (_a = packet.entries.find((entry) => entry.value.subarray(0, 2).equals(target.requestValue))) == null ? void 0 : _a.value;
-    if (current && (previous == null ? void 0 : previous.equals(current))) {
+    const current = await readTargetPeriod(selectors.slice(0, count), read);
+    if (previous == null ? void 0 : previous.equals(current)) {
       return Buffer.from(current);
     }
     previous = current;
   }
   throw new Error(`Conflicting schedule responses for period ${day}/${period}; write cancelled`);
 }
-async function writeScheduleField(relativeId, value, readPeriod, writePeriod) {
-  const definition = getScheduleStateDefinition(relativeId);
-  if (!definition) {
-    throw new Error(`State ${relativeId} is not a schedule state`);
+class SikuScheduleWriter {
+  // A confirmed period can veto a write, never supply bytes for one. In particular,
+  // do not use ioBroker defaults (q=32), queued edits or an earlier adapter run.
+  confirmed = /* @__PURE__ */ new Map();
+  async writeField(deviceId, relativeId, value, readPeriod, writePeriod) {
+    const definition = getScheduleStateDefinition(relativeId);
+    if (!definition) {
+      throw new Error(`State ${relativeId} is not a schedule state`);
+    }
+    const { dayNumber, periodNumber, field } = definition;
+    const replacement = validateScheduleInteger(value, field);
+    const target = periodRequest(dayNumber, periodNumber);
+    const bytes = await readConfirmedPeriod(target, field, readPeriod);
+    const key = `${deviceId}:${dayNumber}/${periodNumber}`;
+    const last = this.confirmed.get(key);
+    if (last && !last.equals(bytes)) {
+      const others = SIKU_SCHEDULE_PERIODS.filter((number) => number !== periodNumber);
+      const day = [target, ...others.map((number) => periodRequest(dayNumber, number))];
+      const checked = await readTargetPeriod(day, readPeriod);
+      if (checked.equals(bytes)) {
+        this.confirmed.set(key, Buffer.from(checked));
+      }
+      throw new Error(
+        `Schedule period ${dayNumber}/${periodNumber} differs from last confirmed value; write cancelled`
+      );
+    }
+    bytes[SCHEDULE_FIELDS[field].offset] = replacement;
+    const response = await writePeriod({ parameter: import_siku_constants.SIKU_PARAMETER_SCHEDULE, value: bytes });
+    validateScheduleResponse(response, [target]);
+    if (!response.entries[0].value.equals(bytes)) {
+      throw new Error(`Schedule write echo mismatch for period ${dayNumber}/${periodNumber}`);
+    }
+    this.confirmed.set(key, Buffer.from(bytes));
+    return decodeScheduleUpdates(response);
   }
-  const replacement = validateScheduleInteger(value, definition.field);
-  const target = periodRequest(definition.dayNumber, definition.periodNumber);
-  const bytes = await readConfirmedPeriod(target, definition.field, readPeriod);
-  bytes[SCHEDULE_FIELDS[definition.field].offset] = replacement;
-  const response = await writePeriod({ parameter: import_siku_constants.SIKU_PARAMETER_SCHEDULE, value: bytes });
-  validateScheduleResponse(response, [target]);
-  return decodeScheduleUpdates(response);
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   SIKU_SCHEDULE_STATE_DEFINITIONS,
   SIKU_SCHEDULE_WRITABLE_STATE_IDS,
+  SikuScheduleWriter,
   buildScheduleReadRequestChunks,
   buildScheduleReadRequests,
   decodeScheduleUpdates,
@@ -250,7 +276,6 @@ async function writeScheduleField(relativeId, value, readPeriod, writePeriod) {
   getScheduleStateDefinitions,
   isScheduleStateId,
   readCompleteSchedulePackets,
-  shouldRefreshSchedule,
-  writeScheduleField
+  shouldRefreshSchedule
 });
 //# sourceMappingURL=siku-schedule.js.map

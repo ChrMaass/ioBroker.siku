@@ -41,7 +41,7 @@ import {
     readCompleteSchedulePackets,
     shouldRefreshSchedule,
     SIKU_SCHEDULE_WRITABLE_STATE_IDS,
-    writeScheduleField,
+    SikuScheduleWriter,
 } from './lib/siku-schedule';
 import {
     buildWriteRequestForState,
@@ -65,7 +65,7 @@ import {
     isAdminMessageOrigin,
 } from './lib/siku-runtime-safety';
 import type { SikuDiscoveredDevice } from './lib/siku-network';
-import type { ParsedSikuPacket, SikuReadRequestEntry, SikuWriteRequestEntry } from './lib/siku-protocol';
+import type { ParsedSikuPacket, SikuReadRequestEntry } from './lib/siku-protocol';
 import type { SikuDevicePollSnapshot, SikuRuntimeDeviceConfig } from './lib/siku-runtime';
 
 type SikuPollTrigger = 'startup' | 'interval';
@@ -104,6 +104,7 @@ class Siku extends utils.Adapter {
     private readonly runtimeDevices = new Map<string, SikuRuntimeDeviceConfig>();
     private readonly operationCoordinator = new SikuOperationCoordinator();
     private readonly lastScheduleRefreshMs = new Map<string, number>();
+    private readonly scheduleWriter = new SikuScheduleWriter();
     private readonly unavailablePasswordDeviceIds = new Set<string>();
     private readonly shutdownController = new AbortController();
     private runtimePasswordRegistry: SikuDevicePasswordRegistry = {};
@@ -266,16 +267,18 @@ class Siku extends utils.Adapter {
     ): Promise<void> {
         await this.enqueueDeviceOperation(device.id, async () => {
             const target = { host: device.host, deviceId: device.id, password: device.password };
-            const write = (request: SikuWriteRequestEntry): Promise<ParsedSikuPacket> =>
-                this.enqueueNetworkOperation(signal => writeDevicePacket({ ...target, parameters: [request], signal }));
-
             if (isScheduleStateId(relativeId)) {
-                const updates = await writeScheduleField(
+                const updates = await this.scheduleWriter.writeField(
+                    device.id,
                     relativeId,
                     value,
                     parameters =>
                         this.enqueueNetworkOperation(signal => readDevicePacket({ ...target, parameters, signal })),
-                    write,
+                    // A lost echo is ambiguous. Never replay a full period from an aging snapshot.
+                    request =>
+                        this.enqueueNetworkOperation(signal =>
+                            writeDevicePacket({ ...target, parameters: [request], retryDelaysMs: [0], signal }),
+                        ),
                 );
                 await this.applyMappedStateUpdates(device, updates);
             } else {
@@ -294,7 +297,9 @@ class Siku extends utils.Adapter {
                         readDevicePacket({ ...target, parameters: [{ parameter }], signal }),
                     );
                 } else {
-                    responsePacket = await write(request);
+                    responsePacket = await this.enqueueNetworkOperation(signal =>
+                        writeDevicePacket({ ...target, parameters: [request], signal }),
+                    );
                 }
                 await this.applyMappedStateUpdates(device, decodeMappedStateResult(responsePacket).updates);
             }

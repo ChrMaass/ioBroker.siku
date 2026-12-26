@@ -1,7 +1,7 @@
 import { fail, rejects } from 'node:assert/strict';
 import { expect } from 'chai';
 import { SikuFunction } from './siku-constants';
-import { buildPacket, buildWritePayload, parsePacket } from './siku-protocol';
+import { buildPacket, buildWritePayload, parsePacket, type SikuWriteRequestEntry } from './siku-protocol';
 import {
     buildScheduleReadRequests,
     buildScheduleReadRequestChunks,
@@ -10,10 +10,18 @@ import {
     isScheduleStateId,
     readCompleteSchedulePackets,
     shouldRefreshSchedule,
-    writeScheduleField,
+    SikuScheduleWriter,
 } from './siku-schedule';
 
 describe('SIKU schedule helpers', () => {
+    const deviceId = '001800354353530B';
+
+    function echo(request: SikuWriteRequestEntry): Promise<ReturnType<typeof parsePacket>> {
+        return Promise.resolve(
+            parsePacket(buildPacket(deviceId, '1111', SikuFunction.Response, buildWritePayload([request]))),
+        );
+    }
+
     function scheduleResponse(
         parameters: ReturnType<typeof buildScheduleReadRequests>,
     ): ReturnType<typeof parsePacket> {
@@ -23,7 +31,7 @@ describe('SIKU schedule helpers', () => {
                 value: Buffer.from([...requestValue, 3, 0, 59, 23]),
             })),
         );
-        return parsePacket(buildPacket('001800354353530B', '1111', SikuFunction.Response, payload));
+        return parsePacket(buildPacket(deviceId, '1111', SikuFunction.Response, payload));
     }
 
     it('builds one extended read request per weekday and period', () => {
@@ -158,7 +166,8 @@ describe('SIKU schedule helpers', () => {
     it('changes only the selected byte of a fresh period, preserving zero values and the reserved byte', async () => {
         const current = scheduleResponse([buildScheduleReadRequests()[27]]);
         current.entries[0].value = Buffer.from([7, 4, 0, 0xab, 15, 0]);
-        const updates = await writeScheduleField(
+        const updates = await new SikuScheduleWriter().writeField(
+            deviceId,
             'schedule.sunday.p4.endMinute',
             0,
             parameters => {
@@ -169,11 +178,7 @@ describe('SIKU schedule helpers', () => {
             },
             request => {
                 expect(request).to.deep.equal({ parameter: 0x0077, value: Buffer.from([7, 4, 0, 0xab, 0, 0]) });
-                return Promise.resolve(
-                    parsePacket(
-                        buildPacket('001800354353530B', '1111', SikuFunction.Response, buildWritePayload([request])),
-                    ),
-                );
+                return echo(request);
             },
         );
         expect(current.entries[0].value[4]).to.equal(15);
@@ -184,7 +189,8 @@ describe('SIKU schedule helpers', () => {
         for (const failure of ['duplicate', 'timeout']) {
             let reads = 0;
             await rejects(
-                writeScheduleField(
+                new SikuScheduleWriter().writeField(
+                    deviceId,
                     'schedule.monday.p1.speed',
                     2,
                     parameters => {
@@ -199,6 +205,67 @@ describe('SIKU schedule helpers', () => {
             );
             expect(reads).to.equal(2);
         }
+    });
+
+    it('isolates confirmations by device, weekday and period and retains them after a failed cross-check', async () => {
+        const writer = new SikuScheduleWriter();
+        const state = 'schedule.monday.p1.speed';
+        const read = (
+            parameters: ReturnType<typeof buildScheduleReadRequests>,
+        ): Promise<ReturnType<typeof parsePacket>> => Promise.resolve(scheduleResponse(parameters));
+        await writer.writeField(deviceId, state, 2, read, echo);
+        await writer.writeField('AAAAAAAAAAAAAAAA', state, 1, read, echo);
+        await writer.writeField(deviceId, 'schedule.tuesday.p1.speed', 1, read, echo);
+        await writer.writeField(deviceId, 'schedule.monday.p2.speed', 1, read, echo);
+
+        const unexpected = (): never => fail('unexpected write');
+        for (const [invalid, diagnostic] of [
+            ['timeout', /timeout/],
+            ['missing', /Incomplete schedule response/],
+            ['disagreement', /last confirmed/],
+        ] as const) {
+            await rejects(
+                writer.writeField(
+                    deviceId,
+                    state,
+                    1,
+                    parameters => {
+                        const packet = scheduleResponse(parameters);
+                        if (parameters.length === 4) {
+                            if (invalid === 'timeout') {
+                                return Promise.reject(new Error('timeout'));
+                            }
+                            if (invalid === 'missing') {
+                                packet.entries.pop();
+                            } else {
+                                packet.entries[0].value[2] = 2;
+                            }
+                        }
+                        return Promise.resolve(packet);
+                    },
+                    unexpected,
+                ),
+                diagnostic,
+            );
+        }
+        await rejects(writer.writeField(deviceId, state, 1, read, unexpected), /last confirmed/);
+        await writer.writeField(deviceId, state, 1, read, echo);
+    });
+
+    it('never promotes a mismatched write echo to the confirmed period', async () => {
+        const writer = new SikuScheduleWriter();
+        const state = 'schedule.monday.p1.speed';
+        await rejects(
+            writer.writeField(
+                deviceId,
+                state,
+                2,
+                parameters => Promise.resolve(scheduleResponse(parameters)),
+                request => echo({ parameter: request.parameter, value: [1, 1, 1, 0, 59, 23] }),
+            ),
+            /echo mismatch/,
+        );
+        await writer.writeField(deviceId, state, 2, parameters => Promise.resolve(scheduleResponse(parameters)), echo);
     });
 
     it('exposes schedule state metadata for subscriptions and period selection', () => {
@@ -221,6 +288,7 @@ describe('SIKU schedule helpers', () => {
     });
 
     it('rejects invalid changes before reading or writing a period', async () => {
+        const writer = new SikuScheduleWriter();
         const unexpected = (): never => fail('unexpected device operation');
         for (const [field, value] of [
             ['speed', 4],
@@ -231,28 +299,29 @@ describe('SIKU schedule helpers', () => {
             ['endHour', null],
         ] as const) {
             await rejects(
-                writeScheduleField(`schedule.tuesday.p1.${field}`, value, unexpected, unexpected),
+                writer.writeField(deviceId, `schedule.tuesday.p1.${field}`, value, unexpected, unexpected),
                 /must be an integer/,
             );
         }
     });
 
     it('never sends a write after a timeout, invalid sibling or ambiguous period response', async () => {
+        const writer = new SikuScheduleWriter();
         const state = 'schedule.monday.p1.speed';
         const unexpected = (): never => fail('unexpected write');
         const invalid = scheduleResponse([buildScheduleReadRequests()[0]]);
         invalid.entries[0].value[5] = 24;
         const ambiguous = scheduleResponse(buildScheduleReadRequests().slice(0, 2));
         await rejects(
-            writeScheduleField(state, 2, () => Promise.reject(new Error('timeout')), unexpected),
+            writer.writeField(deviceId, state, 2, () => Promise.reject(new Error('timeout')), unexpected),
             /timeout/,
         );
         await rejects(
-            writeScheduleField(state, 2, () => Promise.resolve(invalid), unexpected),
+            writer.writeField(deviceId, state, 2, () => Promise.resolve(invalid), unexpected),
             /Schedule end hour/,
         );
         await rejects(
-            writeScheduleField(state, 2, () => Promise.resolve(ambiguous), unexpected),
+            writer.writeField(deviceId, state, 2, () => Promise.resolve(ambiguous), unexpected),
             /Unexpected/,
         );
     });

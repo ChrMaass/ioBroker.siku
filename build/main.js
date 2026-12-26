@@ -42,6 +42,7 @@ class Siku extends utils.Adapter {
   runtimeDevices = /* @__PURE__ */ new Map();
   operationCoordinator = new import_siku_operation_queue.SikuOperationCoordinator();
   lastScheduleRefreshMs = /* @__PURE__ */ new Map();
+  scheduleWriter = new import_siku_schedule.SikuScheduleWriter();
   unavailablePasswordDeviceIds = /* @__PURE__ */ new Set();
   shutdownController = new AbortController();
   runtimePasswordRegistry = {};
@@ -183,13 +184,16 @@ class Siku extends utils.Adapter {
     await this.enqueueDeviceOperation(device.id, async () => {
       var _a;
       const target = { host: device.host, deviceId: device.id, password: device.password };
-      const write = (request) => this.enqueueNetworkOperation((signal) => (0, import_siku_network.writeDevicePacket)({ ...target, parameters: [request], signal }));
       if ((0, import_siku_schedule.isScheduleStateId)(relativeId)) {
-        const updates = await (0, import_siku_schedule.writeScheduleField)(
+        const updates = await this.scheduleWriter.writeField(
+          device.id,
           relativeId,
           value,
           (parameters) => this.enqueueNetworkOperation((signal) => (0, import_siku_network.readDevicePacket)({ ...target, parameters, signal })),
-          write
+          // A lost echo is ambiguous. Never replay a full period from an aging snapshot.
+          (request) => this.enqueueNetworkOperation(
+            (signal) => (0, import_siku_network.writeDevicePacket)({ ...target, parameters: [request], retryDelaysMs: [0], signal })
+          )
         );
         await this.applyMappedStateUpdates(device, updates);
       } else {
@@ -208,7 +212,9 @@ class Siku extends utils.Adapter {
             (signal) => (0, import_siku_network.readDevicePacket)({ ...target, parameters: [{ parameter }], signal })
           );
         } else {
-          responsePacket = await write(request);
+          responsePacket = await this.enqueueNetworkOperation(
+            (signal) => (0, import_siku_network.writeDevicePacket)({ ...target, parameters: [request], signal })
+          );
         }
         await this.applyMappedStateUpdates(device, (0, import_siku_state_mapping.decodeMappedStateResult)(responsePacket).updates);
       }

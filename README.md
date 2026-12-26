@@ -71,9 +71,16 @@ Speed, hour and minute edits use different companion periods so a delayed confir
 field cannot authorize an edit to another field of the same period. If the readings disagree,
 a third read requests three periods. The last two readings of the selected period must match
 byte for byte. Otherwise the adapter sends no write command and tries to reload the week.
-Only the edited field is replaced; ioBroker defaults and queued edits are never used as substitutes
-for the other fields. The protocol has no transaction ID and cannot distinguish all repeated
-replies to identical requests. Avoid simultaneous edits from other apps.
+Only the edited field is replaced. The adapter sends the full period once, without retrying a
+write after a lost echo. It never uses ioBroker defaults, queued edits or cached values to fill
+in the other fields.
+
+After a confirmed write, the adapter remembers the six bytes for that device and period until
+restart. If a later edit reads a different value, the adapter **cancels the edit**, checks all
+four periods of that day and tries to reload the week. If the day confirms an external change,
+the adapter accepts it as the new reference for the next command. Check the refreshed schedule
+and submit a new edit if needed. No cancelled edit is replayed. The protocol has no transaction
+ID or atomic field updates, so avoid simultaneous edits from other apps.
 
 ## Device references
 
@@ -151,6 +158,7 @@ guard for configuration handling, not a security boundary against malicious code
 ### **WORK IN PROGRESS**
 
 - Reject incomplete or invalid weekly schedules and read the current period before changing a single field.
+- Cancel conflicting schedule edits instead of overwriting confirmed changes with delayed replies.
 
 ### 0.2.4 (2026-09-29)
 
