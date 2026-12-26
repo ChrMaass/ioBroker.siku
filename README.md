@@ -65,9 +65,13 @@ The adapter refreshes the week only when the device returns all 28 periods exact
 speeds (0–3), hours (0–23) and minutes (0–59). Otherwise the last complete schedule and
 `diagnostics.lastScheduleRead` stay unchanged, and the next poll retries the refresh.
 
-Each edit first reads the selected period from the device. Only the edited field is replaced;
-ioBroker defaults and queued edits are never used as substitutes for the other fields. If the
-period cannot be verified, the adapter sends no write command and tries to reload the week.
+Each edit reads the selected period twice, first alone and then with another period of the same
+day. The different response sizes prevent a single delayed UDP reply from confirming stale data.
+If the readings disagree, a third read requests three periods. The last two readings of the selected
+period must match byte for byte. Otherwise the adapter sends no write command and tries to reload
+the week. Only the edited field is replaced; ioBroker defaults and queued edits are never used as
+substitutes for the other fields. The protocol has no transaction ID, so avoid simultaneous edits
+from other apps.
 
 ## Device references
 

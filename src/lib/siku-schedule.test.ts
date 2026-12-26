@@ -161,7 +161,12 @@ describe('SIKU schedule helpers', () => {
         const updates = await writeScheduleField(
             'schedule.sunday.p4.endMinute',
             0,
-            () => Promise.resolve(current),
+            parameters => {
+                const packet = scheduleResponse(parameters);
+                packet.entries[0] = current.entries[0];
+                packet.entries.reverse();
+                return Promise.resolve(packet);
+            },
             request => {
                 expect(request).to.deep.equal({ parameter: 0x0077, value: Buffer.from([7, 4, 0, 0xab, 0, 0]) });
                 return Promise.resolve(
@@ -173,6 +178,27 @@ describe('SIKU schedule helpers', () => {
         );
         expect(current.entries[0].value[4]).to.equal(15);
         expect(updates.map(update => update.value)).to.deep.equal([0, 0, 0]);
+    });
+
+    it('does not accept an old single-period reply or a timeout as an independent confirmation', async () => {
+        for (const failure of ['duplicate', 'timeout']) {
+            let reads = 0;
+            await rejects(
+                writeScheduleField(
+                    'schedule.monday.p1.speed',
+                    2,
+                    parameters => {
+                        if (++reads === 2 && failure === 'timeout') {
+                            return Promise.reject(new Error('timeout'));
+                        }
+                        return Promise.resolve(scheduleResponse(parameters.slice(0, 1)));
+                    },
+                    () => fail('unexpected write'),
+                ),
+                failure === 'timeout' ? /timeout/ : /Incomplete schedule response/,
+            );
+            expect(reads).to.equal(2);
+        }
     });
 
     it('exposes schedule state metadata for subscriptions and period selection', () => {

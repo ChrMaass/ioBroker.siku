@@ -206,19 +206,34 @@ function decodeScheduleUpdates(packet) {
     ];
   });
 }
+async function readConfirmedPeriod(target, read) {
+  var _a;
+  const [day, period] = target.requestValue;
+  const otherPeriods = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
+  let previous;
+  for (const count of [1, 2, 3]) {
+    const requests = [target, ...otherPeriods.slice(0, count - 1).map((number) => periodRequest(day, number))];
+    const packet = await read(requests);
+    validateScheduleResponse(packet, requests);
+    const current = (_a = packet.entries.find((entry) => entry.value.subarray(0, 2).equals(target.requestValue))) == null ? void 0 : _a.value;
+    if (current && (previous == null ? void 0 : previous.equals(current))) {
+      return Buffer.from(current);
+    }
+    previous = current;
+  }
+  throw new Error(`Conflicting schedule responses for period ${day}/${period}; write cancelled`);
+}
 async function writeScheduleField(relativeId, value, readPeriod, writePeriod) {
   const definition = getScheduleStateDefinition(relativeId);
   if (!definition) {
     throw new Error(`State ${relativeId} is not a schedule state`);
   }
   const replacement = validateScheduleInteger(value, definition.field);
-  const parameters = [periodRequest(definition.dayNumber, definition.periodNumber)];
-  const current = await readPeriod(parameters);
-  validateScheduleResponse(current, parameters);
-  const bytes = Buffer.from(current.entries[0].value);
+  const target = periodRequest(definition.dayNumber, definition.periodNumber);
+  const bytes = await readConfirmedPeriod(target, readPeriod);
   bytes[SCHEDULE_FIELDS[definition.field].offset] = replacement;
   const response = await writePeriod({ parameter: import_siku_constants.SIKU_PARAMETER_SCHEDULE, value: bytes });
-  validateScheduleResponse(response, parameters);
+  validateScheduleResponse(response, [target]);
   return decodeScheduleUpdates(response);
 }
 // Annotate the CommonJS export names for ESM import in node:

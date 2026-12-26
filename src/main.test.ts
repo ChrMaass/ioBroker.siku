@@ -160,7 +160,7 @@ describe('SIKU schedule synchronization', () => {
     });
 
     it('reads the target period instead of using acknowledged q=32 defaults for sibling fields', async () => {
-        const { adapter, states } = setup(response(first[0]));
+        const { adapter, states } = setup(response(first[0]), response(first[1], first[0]));
         const expected = Buffer.from([1, 1, 2, 0, 30, 8]);
 
         await adapter.onStateChange(`${stateId}.endMinute`, { val: 30, ack: false });
@@ -199,25 +199,53 @@ describe('SIKU schedule synchronization', () => {
         expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain('Write:');
     });
 
-    it('serializes adjacent edits and reads the device again before the second change', async () => {
-        const { adapter } = setup();
-        let current = first[0];
-        readPacket.mock.mockImplementation(() => Promise.resolve(response(current)));
-        writePacket.mock.mockImplementation(({ parameters }) => {
-            current = Buffer.from(parameters[0].value);
-            return Promise.resolve(response(current));
+    for (const delayedCopy of [false, true]) {
+        it(`preserves the first edit when changing the same period again (delayed copy: ${delayedCopy})`, async () => {
+            const { adapter } = setup();
+            const original = Buffer.from([1, 1, 1, 0xab, 15, 8]);
+            let current = original;
+            readPacket.mock.mockImplementation(({ parameters }) => {
+                // A duplicate from the first edit has the same selector as the second single-period read.
+                const target = delayedCopy && parameters.length === 1 ? original : current;
+                return Promise.resolve(response(...first.slice(1, parameters.length), target));
+            });
+            writePacket.mock.mockImplementation(({ parameters }) => {
+                current = Buffer.from(parameters[0].value);
+                return Promise.resolve(response(current));
+            });
+
+            await Promise.all([
+                adapter.onStateChange(`${stateId}.speed`, { val: 3, ack: false }),
+                adapter.onStateChange(`${stateId}.endHour`, { val: 9, ack: false }),
+            ]);
+
+            expect(writePacket.mock.calls.map(call => call.arguments[0].parameters[0].value)).to.deep.equal([
+                Buffer.from([1, 1, 3, 0xab, 15, 8]),
+                Buffer.from([1, 1, 3, 0xab, 15, 9]),
+            ]);
+            expect(readPacket.mock.calls.map(call => call.arguments[0].parameters.length)).to.deep.equal(
+                delayedCopy ? [1, 2, 1, 2, 3] : [1, 2, 1, 2],
+            );
         });
+    }
 
-        await Promise.all([
-            adapter.onStateChange(`${stateId}.speed`, { val: 3, ack: false }),
-            adapter.onStateChange(`${stateId}.endHour`, { val: 9, ack: false }),
-        ]);
-
-        expect(readPacket.mock.callCount()).to.equal(2);
-        expect(writePacket.mock.calls[0].arguments[0].parameters[0].value).to.deep.equal(
-            Buffer.from([1, 1, 3, 0, 15, 8]),
+    it('does not write on continuing disagreement and restores the verified week', async () => {
+        const changed = Buffer.from(first[0]);
+        changed[3] = 0xab;
+        const { adapter, states, scheduleIds } = setup(
+            response(first[0]),
+            response(changed, first[1]),
+            response(first[0], first[1], first[2]),
+            response(...first),
+            response(...second),
         );
-        expect(current).to.deep.equal(Buffer.from([1, 1, 3, 0, 15, 9]));
+
+        await adapter.onStateChange(`${stateId}.endHour`, { val: 9, ack: false });
+
+        expect(writePacket.mock.callCount()).to.equal(0);
+        expect(scheduleIds()).to.have.lengthOf(84);
+        expect(states.get(`${prefix}.schedule.monday.p1.endHour`)).to.equal(8);
+        expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain('Write:');
     });
 });
 

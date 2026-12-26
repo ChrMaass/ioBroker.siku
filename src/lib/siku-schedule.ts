@@ -25,6 +25,8 @@ interface ScheduleReadRequest extends SikuReadRequestEntry {
     requestValue: Buffer;
 }
 
+type ReadSchedule = (parameters: ScheduleReadRequest[]) => Promise<ParsedSikuPacket>;
+
 const SCHEDULE_FIELDS = {
     speed: { offset: 2, max: 3, name: 'Schedule speed' },
     endHour: { offset: 5, max: 23, name: 'Schedule end hour' },
@@ -215,9 +217,7 @@ function validateScheduleResponse(packet: ParsedSikuPacket, requests: readonly S
  *
  * @param readChunk Reads one response-size-safe schedule chunk.
  */
-export async function readCompleteSchedulePackets(
-    readChunk: (parameters: ScheduleReadRequest[]) => Promise<ParsedSikuPacket>,
-): Promise<ParsedSikuPacket[]> {
+export async function readCompleteSchedulePackets(readChunk: ReadSchedule): Promise<ParsedSikuPacket[]> {
     const packets: ParsedSikuPacket[] = [];
     for (const parameters of buildScheduleReadRequestChunks()) {
         const packet = await readChunk(parameters);
@@ -258,10 +258,33 @@ export function decodeScheduleUpdates(packet: ParsedSikuPacket): SikuRelativeSta
     });
 }
 
+// A delayed reply to a previous edit can match the same day and period. Vary the
+// number of selectors so one such datagram cannot also confirm its own old value.
+// Only two consecutive identical six-byte snapshots authorize a full-period write.
+async function readConfirmedPeriod(target: ScheduleReadRequest, read: ReadSchedule): Promise<Buffer> {
+    const [day, period] = target.requestValue;
+    const otherPeriods = SIKU_SCHEDULE_PERIODS.filter(number => number !== period);
+    let previous: Buffer | undefined;
+
+    for (const count of [1, 2, 3]) {
+        const requests = [target, ...otherPeriods.slice(0, count - 1).map(number => periodRequest(day, number))];
+        const packet = await read(requests);
+        validateScheduleResponse(packet, requests);
+        // Replies may be reordered. Never publish or copy a neighbouring period.
+        const current = packet.entries.find(entry => entry.value.subarray(0, 2).equals(target.requestValue))?.value;
+        if (current && previous?.equals(current)) {
+            return Buffer.from(current);
+        }
+        previous = current;
+    }
+
+    throw new Error(`Conflicting schedule responses for period ${day}/${period}; write cancelled`);
+}
+
 /**
  * Called inside the device queue. Even an acknowledged ioBroker state can still be a
- * substitute (q=32) or a value from a previous run. Read the actual period immediately
- * before the write and replace only the requested byte, preserving the reserved byte.
+ * substitute (q=32) or a value from a previous run. Confirm the actual period on
+ * the device and replace only the requested byte, preserving the reserved byte.
  *
  * @param relativeId Schedule state changed by the user
  * @param value New value for that field
@@ -271,7 +294,7 @@ export function decodeScheduleUpdates(packet: ParsedSikuPacket): SikuRelativeSta
 export async function writeScheduleField(
     relativeId: string,
     value: ioBroker.StateValue,
-    readPeriod: (parameters: ScheduleReadRequest[]) => Promise<ParsedSikuPacket>,
+    readPeriod: ReadSchedule,
     writePeriod: (request: SikuWriteRequestEntry) => Promise<ParsedSikuPacket>,
 ): Promise<SikuRelativeStateUpdate[]> {
     const definition = getScheduleStateDefinition(relativeId);
@@ -280,12 +303,10 @@ export async function writeScheduleField(
     }
 
     const replacement = validateScheduleInteger(value, definition.field);
-    const parameters = [periodRequest(definition.dayNumber, definition.periodNumber)];
-    const current = await readPeriod(parameters);
-    validateScheduleResponse(current, parameters);
-    const bytes = Buffer.from(current.entries[0].value);
+    const target = periodRequest(definition.dayNumber, definition.periodNumber);
+    const bytes = await readConfirmedPeriod(target, readPeriod);
     bytes[SCHEDULE_FIELDS[definition.field].offset] = replacement;
     const response = await writePeriod({ parameter: SIKU_PARAMETER_SCHEDULE, value: bytes });
-    validateScheduleResponse(response, parameters);
+    validateScheduleResponse(response, [target]);
     return decodeScheduleUpdates(response);
 }
