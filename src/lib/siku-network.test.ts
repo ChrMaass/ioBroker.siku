@@ -9,6 +9,7 @@ import {
     parseDiscoveryResponse,
     readDevicePacket,
     sendWriteOnlyDevicePacket,
+    RequestTimeoutError,
     synchronizeRtc,
     writeDevicePacket,
 } from './siku-network';
@@ -648,6 +649,7 @@ describe('SIKU network helpers', () => {
                                         5,
                                         4,
                                         26,
+                                        ...(calls.length === 2 ? [1, 1] : []),
                                     ]),
                                 ),
                             );
@@ -660,6 +662,40 @@ describe('SIKU network helpers', () => {
             }
             expect(calls).to.deep.equal([SikuFunction.ReadWrite, SikuFunction.Read]);
             expect(result).to.equal(success ? target : undefined);
+        });
+    }
+
+    for (const lateEcho of [false, true]) {
+        it(`never resends a timed-out RTC write (late echo: ${lateEcho})`, async () => {
+            const deviceId = '001800354353530B';
+            const calls: number[] = [];
+            const target = new Date(2026, 3, 17, 5, 4, 3);
+            let result: Date | undefined;
+            try {
+                result = await synchronizeRtc(
+                    { host: 'localhost', deviceId, password: '1111' },
+                    {
+                        requestOnce: (_host, _port, payload) => {
+                            calls.push(parsePacket(payload).functionCode);
+                            if (calls.length === 1) {
+                                return Promise.reject(new RequestTimeoutError());
+                            }
+                            const data = [0xfe, 3, 0x6f, 3, 4, 5, 0xfe, 4, 0x70, 17, 5, 4, 26];
+                            if (!lateEcho) {
+                                data.push(1, 1);
+                            }
+                            return Promise.resolve(
+                                buildPacket(Buffer.from(deviceId), '1111', SikuFunction.Response, Buffer.from(data)),
+                            );
+                        },
+                    },
+                    () => target,
+                );
+            } catch (error) {
+                expect(String(error)).to.contain('missing parameter 0x0001');
+            }
+            expect(calls).to.deep.equal([SikuFunction.ReadWrite, SikuFunction.Read]);
+            expect(result).to.equal(lateEcho ? undefined : target);
         });
     }
 

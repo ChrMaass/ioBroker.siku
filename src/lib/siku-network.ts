@@ -10,6 +10,7 @@ import {
     SIKU_PARAMETER_DEVICE_ID,
     SIKU_PARAMETER_RTC_TIME,
     SIKU_PARAMETER_RTC_CALENDAR,
+    SIKU_PARAMETER_POWER,
     SIKU_TIME_CHECK_PARAMETERS,
     SIKU_PARAMETER_DEVICE_TYPE,
     SIKU_REQUEST_RETRY_DELAYS_MS,
@@ -25,7 +26,7 @@ import {
     parsePacket,
     toHex,
 } from './siku-protocol';
-import { decodeRtcSnapshot, encodeRtcCalendar, encodeRtcTime } from './siku-time';
+import { clockDifferenceMs, decodeRtcSnapshot, encodeRtcCalendar, encodeRtcTime } from './siku-time';
 import type { ParsedSikuPacket, SikuReadRequestEntry, SikuWriteRequestEntry } from './siku-protocol';
 
 export interface SikuDiscoveredDevice {
@@ -292,7 +293,7 @@ async function requestOnce(
         };
 
         function onTimeout(): void {
-            finish(new Error(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
+            finish(new RequestTimeoutError(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
         }
 
         function onAbort(): void {
@@ -449,6 +450,8 @@ function normalizeWriteValue(value: SikuWriteRequestEntry['value']): Buffer {
 
     return Buffer.from(value);
 }
+
+export class RequestTimeoutError extends Error {}
 
 class RtcTimeEchoMismatch extends Error {}
 
@@ -613,6 +616,8 @@ export async function synchronizeRtc(
         await writeDevicePacket(
             {
                 ...options,
+                // Never resend an aging clock value after a lost response.
+                retryDelaysMs: [0],
                 parameters: [
                     { parameter: SIKU_PARAMETER_RTC_TIME, value: encodeRtcTime(target) },
                     { parameter: SIKU_PARAMETER_RTC_CALENDAR, value: encodeRtcCalendar(target) },
@@ -621,14 +626,15 @@ export async function synchronizeRtc(
             dependencies,
         );
     } catch (error) {
-        if (!(error instanceof RtcTimeEchoMismatch)) {
+        if (!(error instanceof RtcTimeEchoMismatch || error instanceof RequestTimeoutError)) {
             throw error;
         }
         const packet = await readDevicePacket(
             {
                 ...options,
                 retryDelaysMs: [0],
-                parameters: SIKU_TIME_CHECK_PARAMETERS.map(parameter => ({ parameter })),
+                // An old RTC write echo cannot satisfy this extra read-only field.
+                parameters: [...SIKU_TIME_CHECK_PARAMETERS, SIKU_PARAMETER_POWER].map(parameter => ({ parameter })),
             },
             dependencies,
         );
@@ -636,7 +642,7 @@ export async function synchronizeRtc(
         const reference = now();
         if (
             !snapshot.calendarValue.equals(encodeRtcCalendar(reference)) ||
-            Math.abs(snapshot.deviceDate.getTime() - reference.getTime()) > 2000
+            Math.abs(clockDifferenceMs(snapshot.deviceDate, reference)) > 2000
         ) {
             throw error;
         }

@@ -3,6 +3,7 @@ import { buildPacket, parsePacket } from './siku-protocol';
 import { SikuFunction } from './siku-constants';
 import {
     calculateClockDriftSeconds,
+    clockDifferenceMs,
     decodeRtcDate,
     decodeRtcSnapshot,
     encodeRtcCalendar,
@@ -28,6 +29,25 @@ describe('SIKU time helpers', () => {
         expect(decoded.getHours()).to.equal(5);
         expect(decoded.getMinutes()).to.equal(4);
         expect(decoded.getSeconds()).to.equal(3);
+    });
+
+    it('handles the repeated Berlin hour and uses the actual year for spring DST', () => {
+        const previous = process.env.TZ;
+        try {
+            process.env.TZ = 'Europe/Berlin';
+            const device = decodeRtcDate(Buffer.from([3, 30, 2]), Buffer.from([25, 7, 10, 26]));
+            const reference = new Date('2026-10-25T02:30:03+01:00');
+            expect(reference.getTime() - device.getTime()).to.equal(3_600_000);
+            expect(clockDifferenceMs(device, reference)).to.equal(0);
+            expect(calculateClockDriftSeconds(device, reference)).to.equal(0);
+            expect(decodeRtcDate(Buffer.from([0, 30, 2]), Buffer.from([26, 4, 3, 26])).getHours()).to.equal(2);
+        } finally {
+            if (previous === undefined) {
+                delete process.env.TZ;
+            } else {
+                process.env.TZ = previous;
+            }
+        }
     });
 
     it('rejects malformed or impossible RTC payloads', () => {

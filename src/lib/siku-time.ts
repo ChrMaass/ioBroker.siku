@@ -74,8 +74,7 @@ export function decodeRtcDate(timeValue: Buffer, calendarValue: Buffer): Date {
     ensureRange(month, 1, 12, 'RTC month');
     ensureRange(year, 0, 99, 'RTC year');
 
-    const date = new Date(2000, month - 1, day, hours, minutes, seconds, 0);
-    date.setFullYear(2000 + year);
+    const date = new Date(2000 + year, month - 1, day, hours, minutes, seconds, 0);
 
     if (
         date.getFullYear() !== 2000 + year ||
@@ -115,6 +114,18 @@ export function decodeRtcSnapshot(packet: ParsedSikuPacket): SikuRtcSnapshot {
 }
 
 /**
+ * Project both dates onto the local clock face. The RTC has no UTC offset and
+ * cannot distinguish the two occurrences of the same hour in autumn.
+ *
+ * @param deviceDate - Local timestamp decoded from the RTC
+ * @param referenceDate - Current local system time
+ */
+export function clockDifferenceMs(deviceDate: Date, referenceDate: Date): number {
+    const localMs = (date: Date): number => date.getTime() - date.getTimezoneOffset() * 60_000;
+    return localMs(referenceDate) - localMs(deviceDate);
+}
+
+/**
  * Returns the signed difference in seconds between the reference time and the device time.
  * A positive value means the device is behind the system time.
  *
@@ -122,5 +133,5 @@ export function decodeRtcSnapshot(packet: ParsedSikuPacket): SikuRtcSnapshot {
  * @param referenceDate - Current local system time
  */
 export function calculateClockDriftSeconds(deviceDate: Date, referenceDate: Date): number {
-    return Math.round((referenceDate.getTime() - deviceDate.getTime()) / 1000);
+    return Math.round(clockDifferenceMs(deviceDate, referenceDate) / 1000);
 }

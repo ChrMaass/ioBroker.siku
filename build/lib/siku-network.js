@@ -28,6 +28,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var siku_network_exports = {};
 __export(siku_network_exports, {
+  RequestTimeoutError: () => RequestTimeoutError,
   discoverDevices: () => discoverDevices,
   isDiscoverySelfEcho: () => isDiscoverySelfEcho,
   parseDiscoveryResponse: () => parseDiscoveryResponse,
@@ -190,7 +191,7 @@ async function requestOnce(host, port, payload, timeoutMs, localPort = port, bin
       }
     };
     function onTimeout() {
-      finish(new Error(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
+      finish(new RequestTimeoutError(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
     }
     function onAbort() {
       finish(createAbortError());
@@ -308,6 +309,8 @@ function normalizeWriteValue(value) {
   }
   return Buffer.from(value);
 }
+class RequestTimeoutError extends Error {
+}
 class RtcTimeEchoMismatch extends Error {
 }
 function validateWriteEcho(packet, parameters, host) {
@@ -406,6 +409,8 @@ async function synchronizeRtc(options, dependencies = {}, now = () => /* @__PURE
     await writeDevicePacket(
       {
         ...options,
+        // Never resend an aging clock value after a lost response.
+        retryDelaysMs: [0],
         parameters: [
           { parameter: import_siku_constants.SIKU_PARAMETER_RTC_TIME, value: (0, import_siku_time.encodeRtcTime)(target) },
           { parameter: import_siku_constants.SIKU_PARAMETER_RTC_CALENDAR, value: (0, import_siku_time.encodeRtcCalendar)(target) }
@@ -414,20 +419,21 @@ async function synchronizeRtc(options, dependencies = {}, now = () => /* @__PURE
       dependencies
     );
   } catch (error) {
-    if (!(error instanceof RtcTimeEchoMismatch)) {
+    if (!(error instanceof RtcTimeEchoMismatch || error instanceof RequestTimeoutError)) {
       throw error;
     }
     const packet = await readDevicePacket(
       {
         ...options,
         retryDelaysMs: [0],
-        parameters: import_siku_constants.SIKU_TIME_CHECK_PARAMETERS.map((parameter) => ({ parameter }))
+        // An old RTC write echo cannot satisfy this extra read-only field.
+        parameters: [...import_siku_constants.SIKU_TIME_CHECK_PARAMETERS, import_siku_constants.SIKU_PARAMETER_POWER].map((parameter) => ({ parameter }))
       },
       dependencies
     );
     const snapshot = (0, import_siku_time.decodeRtcSnapshot)(packet);
     const reference = now();
-    if (!snapshot.calendarValue.equals((0, import_siku_time.encodeRtcCalendar)(reference)) || Math.abs(snapshot.deviceDate.getTime() - reference.getTime()) > 2e3) {
+    if (!snapshot.calendarValue.equals((0, import_siku_time.encodeRtcCalendar)(reference)) || Math.abs((0, import_siku_time.clockDifferenceMs)(snapshot.deviceDate, reference)) > 2e3) {
       throw error;
     }
   }
@@ -506,6 +512,7 @@ async function discoverDevices(options, dependencies = {}) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  RequestTimeoutError,
   discoverDevices,
   isDiscoverySelfEcho,
   parseDiscoveryResponse,
