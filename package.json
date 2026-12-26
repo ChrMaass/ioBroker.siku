@@ -44,9 +44,9 @@
     "@alcalzone/release-script-plugin-iobroker": "^5.2.0",
     "@alcalzone/release-script-plugin-license": "^5.2.2",
     "@alcalzone/release-script-plugin-manual-review": "^5.2.0",
-    "@iobroker/adapter-dev": "^1.5.0",
+    "@iobroker/adapter-dev": "^2.0.0",
     "@iobroker/eslint-config": "^2.3.4",
-    "@iobroker/testing": "^6.3.0",
+    "@iobroker/testing": "^6.3.6",
     "@tsconfig/node22": "^22.0.6",
     "@types/iobroker": "npm:@iobroker/types@^7.2.2",
     "@types/node": "^22",
@@ -57,8 +57,15 @@
     "typescript": "~6.0.3"
   },
   "overrides": {
-    "@iobroker/testing": {
-      "@alcalzone/esbuild-register": "npm:esbuild-register@3.6.0"
+    "mocha@12": {
+      "glob": "^15.0.14",
+      "minimatch": "^11.0.27"
+    },
+    "nyc": {
+      "glob": "^15.0.14",
+      "test-exclude@8": {
+        "minimatch": "^11.0.27"
+      }
     }
   },
   "main": "build/main.js",
