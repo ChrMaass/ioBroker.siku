@@ -160,6 +160,10 @@ guard for configuration handling, not a security boundary against malicious code
 <!-- Release script placeholder for the next version. Keep this heading at the start of a line. -->
 ### **WORK IN PROGRESS**
 
+### 0.2.5 (2026-12-26)
+
+- Synchronize the clock at dispatch time and verify uncertain replies without repeating writes.
+- Update dependencies and restore clean dependency audits.
 - Ignore control, reset and weekly schedule commands for disabled devices.
 - Prevent older poll and schedule read-back results from overwriting newly confirmed changes.
 - Reject incomplete or invalid weekly schedules and read the current period before changing a single field.

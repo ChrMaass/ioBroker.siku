@@ -1,8 +1,21 @@
 {
   "common": {
     "name": "siku",
-    "version": "0.2.4",
+    "version": "0.2.5",
     "news": {
+      "0.2.5": {
+        "en": "Improve clock synchronization and weekly schedules. Ignore commands for disabled fans.",
+        "de": "Zeitabgleich und Wochenpläne verbessert. Befehle für deaktivierte Lüfter werden ignoriert.",
+        "ru": "Улучшены синхронизация часов и недельные расписания. Команды для отключённых вентиляторов игнорируются.",
+        "pt": "Melhorias na sincronização do relógio e nos horários semanais. Comandos para ventiladores desativados são ignorados.",
+        "nl": "Kloksynchronisatie en weekschema’s verbeterd. Opdrachten voor uitgeschakelde apparaten worden genegeerd.",
+        "fr": "Synchronisation de l’horloge et programmes hebdomadaires améliorés. Les commandes des ventilateurs désactivés sont ignorées.",
+        "it": "Migliorati la sincronizzazione dell’orologio e i programmi settimanali. I comandi per i ventilatori disabilitati vengono ignorati.",
+        "es": "Mejoras en la sincronización del reloj y los horarios semanales. Se ignoran las órdenes para ventiladores deshabilitados.",
+        "pl": "Ulepszono synchronizację zegara i harmonogramy tygodniowe. Polecenia dla wyłączonych urządzeń są ignorowane.",
+        "uk": "Поліпшено синхронізацію годинника й тижневі розклади. Команди для деактивованих вентиляторів ігноруються.",
+        "zh-cn": "改进时钟同步和每周计划。忽略发给已禁用风扇的命令。"
+      },
       "0.2.4": {
         "en": "- Update the runtime adapter-core dependency to 3.4.3.\n- Update compatible development dependencies, remove the obsolete dev-server hot-reload stack,\n  and enforce full dependency audits in CI.",
         "de": "- Aktualisieren Sie die Laufzeitkernabhängigkeit auf 3.4.3.\n- Kompatible Abhängigkeiten aktualisieren, den veralteten Dev-Server-Hot-Reload-Stack entfernen,\n  und erzwingen Sie Abhängigkeitsprüfungen in CI.",
@@ -80,19 +93,6 @@
         "pl": "Usunięto nieużywane tłumaczenia Admin, udokumentowano zaawansowane polecenia messagebox i wzmocniono ustawienie progu synchronizacji czasu.",
         "uk": "Очищено невикористані переклади Admin, задокументовано розширені команди messagebox і посилено налаштування порога синхронізації часу.",
         "zh-cn": "清理未使用的 Admin 翻译，记录高级 messagebox 命令，并强化时间同步阈值设置。"
-      },
-      "0.1.7": {
-        "en": "Converted runtime logs and ioBroker object labels to English and added Node.js-safe timer interval limits.",
-        "de": "Runtime-Logs und ioBroker-Objektbezeichnungen auf Englisch umgestellt und Node.js-sichere Timer-Intervallgrenzen ergänzt.",
-        "ru": "Журналы выполнения и названия объектов ioBroker переведены на английский, добавлены безопасные для Node.js ограничения интервалов таймеров.",
-        "pt": "Convertidos logs de runtime e nomes de objetos ioBroker para inglês e adicionados limites de intervalos de timer seguros para Node.js.",
-        "nl": "Runtime-logs en ioBroker-objectlabels naar Engels omgezet en Node.js-veilige timerintervallimieten toegevoegd.",
-        "fr": "Journaux d’exécution et libellés des objets ioBroker passés en anglais, avec limites d’intervalles de minuterie sûres pour Node.js.",
-        "it": "Convertiti in inglese i log runtime e le etichette degli oggetti ioBroker e aggiunti limiti degli intervalli timer sicuri per Node.js.",
-        "es": "Convertidos al inglés los registros de ejecución y las etiquetas de objetos ioBroker, y añadidos límites de intervalos de temporizador seguros para Node.js.",
-        "pl": "Przeniesiono logi działania i etykiety obiektów ioBroker na język angielski oraz dodano bezpieczne dla Node.js limity interwałów timerów.",
-        "uk": "Журнали виконання та назви об’єктів ioBroker переведено англійською, додано безпечні для Node.js обмеження інтервалів таймерів.",
-        "zh-cn": "将运行时日志和 ioBroker 对象标签改为英文，并添加 Node.js 安全的定时器间隔限制。"
       }
     },
     "titleLang": {
