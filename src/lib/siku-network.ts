@@ -250,13 +250,18 @@ async function bindRequestSocket(localPort: number): Promise<dgram.Socket> {
     return socket;
 }
 
+interface SikuResponseWindow {
+    accept(message: Buffer, remoteInfo: dgram.RemoteInfo): ParsedSikuPacket | undefined;
+    readonly discardSummary: string;
+}
+
 async function requestOnce(
     host: string,
     port: number,
     payload: Buffer,
     timeoutMs: number,
     localPort: number,
-    acceptResponse: (message: Buffer, remoteInfo: dgram.RemoteInfo) => ParsedSikuPacket | undefined,
+    responseWindow: SikuResponseWindow,
     bindRequest: (localPort: number) => Promise<SikuRequestSocket> = bindRequestSocket,
     signal?: AbortSignal,
 ): Promise<ParsedSikuPacket> {
@@ -270,24 +275,31 @@ async function requestOnce(
         const timeoutHandle = setTimeout(onTimeout, timeoutMs);
         timeoutHandle.unref?.();
 
-        const cleanup = (): void => {
+        const cleanup = (): boolean => {
+            if (finished) {
+                return false;
+            }
+            finished = true;
             clearTimeout(timeoutHandle);
             signal?.removeEventListener('abort', onAbort);
             closeSocketSafely(socket);
+            return true;
         };
 
-        const finish = (error?: Error, response?: ParsedSikuPacket): void => {
-            if (finished) {
-                return;
-            }
-            finished = true;
-            cleanup();
-            if (error) {
+        const fail = (error: Error): void => {
+            if (cleanup()) {
                 reject(error);
-            } else if (response) {
-                resolve(response);
-            } else {
-                reject(new Error('No response received'));
+            }
+        };
+
+        // The receive window ends with a match or our own timeout. Socket errors and
+        // aborts go directly to fail(), preserving the original error and its code.
+        const finish = (result: ParsedSikuPacket | Error): void => {
+            if (result instanceof Error) {
+                result.message += responseWindow.discardSummary;
+                fail(result);
+            } else if (cleanup()) {
+                resolve(result);
             }
         };
 
@@ -296,7 +308,7 @@ async function requestOnce(
         }
 
         function onAbort(): void {
-            finish(createAbortError());
+            fail(createAbortError());
         }
 
         if (signal?.aborted) {
@@ -304,26 +316,26 @@ async function requestOnce(
             return;
         }
         signal?.addEventListener('abort', onAbort, { once: true });
-        socket.on('error', finish);
+        socket.on('error', fail);
         socket.on('message', (message, remoteInfo) => {
             // A busy event loop can dispatch this message before an overdue timer.
             if (performance.now() >= deadline) {
                 onTimeout();
                 return;
             }
-            const packet = acceptResponse(message, remoteInfo);
+            const packet = responseWindow.accept(message, remoteInfo);
             if (packet) {
-                finish(undefined, packet);
+                finish(packet);
             }
         });
         try {
             socket.send(payload, port, host, error => {
                 if (error) {
-                    finish(error);
+                    fail(error);
                 }
             });
         } catch (error) {
-            finish(error as Error);
+            fail(error instanceof Error ? error : new Error(String(error)));
         }
     });
 }
@@ -375,7 +387,7 @@ function getParameterCounts(parameters: readonly number[]): Map<number, number> 
 
 function validateResponseDeviceId(bytes: Buffer, expectedDeviceId: string, host: string): void {
     // Node's ASCII decoder drops the high bit, so check the original bytes first.
-    if (!isAscii(bytes) || bytes.toString('ascii').toUpperCase() !== expectedDeviceId.toUpperCase()) {
+    if (!isAscii(bytes) || decodeAscii(bytes).toUpperCase() !== expectedDeviceId.toUpperCase()) {
         throw new Error(`Device ID mismatch in response from ${host}`);
     }
 }
@@ -421,6 +433,36 @@ function parseCorrelatedResponse(
     return packet;
 }
 
+function createResponseWindow(
+    host: string,
+    port: number,
+    parseResponse: (message: Buffer) => ParsedSikuPacket,
+): SikuResponseWindow {
+    // Keep bounded diagnostics across attempts, even if a later attempt is silent.
+    let discarded = 0;
+    let lastRejection: string | undefined;
+    const discard = (reason: string): undefined => {
+        discarded++;
+        lastRejection = reason;
+        return undefined;
+    };
+    return {
+        accept(message, remoteInfo) {
+            if (remoteInfo.address !== host || remoteInfo.port !== port) {
+                return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
+            }
+            try {
+                return parseResponse(message);
+            } catch (error) {
+                return discard(error instanceof Error ? error.message : String(error));
+            }
+        },
+        get discardSummary() {
+            return lastRejection ? `; discarded ${discarded} response(s), last: ${lastRejection}` : '';
+        },
+    };
+}
+
 async function executeRequestWithRetries(
     host: string,
     port: number,
@@ -436,24 +478,7 @@ async function executeRequestWithRetries(
     const expectedCounts = getParameterCounts(expectedParameters);
     const parseResponse = (message: Buffer): ParsedSikuPacket =>
         parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
-    // Keep bounded diagnostics across attempts, even if a later attempt is silent.
-    let discarded = 0;
-    let lastRejection: string | undefined;
-    const discard = (reason: string): undefined => {
-        discarded++;
-        lastRejection = reason;
-        return undefined;
-    };
-    const acceptResponse = (message: Buffer, remoteInfo: dgram.RemoteInfo): ParsedSikuPacket | undefined => {
-        if (remoteInfo.address !== host || remoteInfo.port !== port) {
-            return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
-        }
-        try {
-            return parseResponse(message);
-        } catch (error) {
-            return discard(error instanceof Error ? error.message : String(error));
-        }
-    };
+    const responseWindow = createResponseWindow(host, port, parseResponse);
     let lastError: Error | undefined;
 
     for (const retryDelay of retryDelaysMs) {
@@ -473,7 +498,7 @@ async function executeRequestWithRetries(
                 payload,
                 timeoutMs,
                 localPort,
-                acceptResponse,
+                responseWindow,
                 dependencies.bindRequestSocket,
                 signal,
             );
@@ -485,10 +510,6 @@ async function executeRequestWithRetries(
         }
     }
 
-    if (lastError && lastRejection) {
-        // Callers may distinguish transport failures by their original error class or code.
-        lastError.message += `; discarded ${discarded} response(s), last: ${lastRejection}`;
-    }
     throw lastError ?? new Error(`Unable to communicate with ${host}`);
 }
 

@@ -168,6 +168,15 @@ describe('SIKU unicast receive window', () => {
         expect(packet.entries[0].unsupported).to.equal(true);
     });
 
+    it('accepts a NUL-padded reported device ID without masking non-ASCII bytes', async () => {
+        const padded = Buffer.from(`${target.deviceId.toLowerCase()}\0`, 'ascii');
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 0x7c }] },
+            { requestOnce: () => Promise.resolve(response([0xfe, padded.length, 0x7c, ...padded])) },
+        );
+        expect(packet.entries[0].value).to.deep.equal(padded);
+    });
+
     it('skips an empty value but still accepts a zero byte as a valid response', async () => {
         const value = await readPowerValue(response([0xfe, 0, 1]), response([1, 0]));
         expect(value).to.deep.equal(Buffer.from([0]));
@@ -348,7 +357,7 @@ describe('SIKU unicast receive window', () => {
     });
 
     it('propagates a socket error after an unrelated datagram instead of waiting for a timeout', async () => {
-        const failure = new Error('interface unavailable');
+        const failure = Object.freeze(new Error('interface unavailable'));
         const socket = new FakeUdpSocket(4000, socket => {
             socket.emit('message', response([2, 1]), remote);
             socket.emit('error', failure);

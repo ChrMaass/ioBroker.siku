@@ -161,7 +161,7 @@ async function bindRequestSocket(localPort) {
   });
   return socket;
 }
-async function requestOnce(host, port, payload, timeoutMs, localPort, acceptResponse, bindRequest = bindRequestSocket, signal) {
+async function requestOnce(host, port, payload, timeoutMs, localPort, responseWindow, bindRequest = bindRequestSocket, signal) {
   throwIfAborted(signal);
   const socket = await bindRequest(localPort);
   return new Promise((resolve, reject) => {
@@ -171,54 +171,58 @@ async function requestOnce(host, port, payload, timeoutMs, localPort, acceptResp
     const timeoutHandle = setTimeout(onTimeout, timeoutMs);
     (_a = timeoutHandle.unref) == null ? void 0 : _a.call(timeoutHandle);
     const cleanup = () => {
+      if (finished) {
+        return false;
+      }
+      finished = true;
       clearTimeout(timeoutHandle);
       signal == null ? void 0 : signal.removeEventListener("abort", onAbort);
       closeSocketSafely(socket);
+      return true;
     };
-    const finish = (error, response) => {
-      if (finished) {
-        return;
-      }
-      finished = true;
-      cleanup();
-      if (error) {
+    const fail = (error) => {
+      if (cleanup()) {
         reject(error);
-      } else if (response) {
-        resolve(response);
-      } else {
-        reject(new Error("No response received"));
+      }
+    };
+    const finish = (result) => {
+      if (result instanceof Error) {
+        result.message += responseWindow.discardSummary;
+        fail(result);
+      } else if (cleanup()) {
+        resolve(result);
       }
     };
     function onTimeout() {
       finish(new Error(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
     }
     function onAbort() {
-      finish(createAbortError());
+      fail(createAbortError());
     }
     if (signal == null ? void 0 : signal.aborted) {
       onAbort();
       return;
     }
     signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
-    socket.on("error", finish);
+    socket.on("error", fail);
     socket.on("message", (message, remoteInfo) => {
       if (performance.now() >= deadline) {
         onTimeout();
         return;
       }
-      const packet = acceptResponse(message, remoteInfo);
+      const packet = responseWindow.accept(message, remoteInfo);
       if (packet) {
-        finish(void 0, packet);
+        finish(packet);
       }
     });
     try {
       socket.send(payload, port, host, (error) => {
         if (error) {
-          finish(error);
+          fail(error);
         }
       });
     } catch (error) {
-      finish(error);
+      fail(error instanceof Error ? error : new Error(String(error)));
     }
   });
 }
@@ -257,7 +261,7 @@ function getParameterCounts(parameters) {
   return counts;
 }
 function validateResponseDeviceId(bytes, expectedDeviceId, host) {
-  if (!(0, import_node_buffer.isAscii)(bytes) || bytes.toString("ascii").toUpperCase() !== expectedDeviceId.toUpperCase()) {
+  if (!(0, import_node_buffer.isAscii)(bytes) || (0, import_siku_protocol.decodeAscii)(bytes).toUpperCase() !== expectedDeviceId.toUpperCase()) {
     throw new Error(`Device ID mismatch in response from ${host}`);
   }
 }
@@ -293,9 +297,7 @@ function parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts
   }
   return packet;
 }
-async function executeRequestWithRetries(host, port, payload, timeoutMs, localPort, retryDelaysMs, expectedDeviceId, expectedParameters, signal, dependencies) {
-  const expectedCounts = getParameterCounts(expectedParameters);
-  const parseResponse = (message) => parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
+function createResponseWindow(host, port, parseResponse) {
   let discarded = 0;
   let lastRejection;
   const discard = (reason) => {
@@ -303,16 +305,26 @@ async function executeRequestWithRetries(host, port, payload, timeoutMs, localPo
     lastRejection = reason;
     return void 0;
   };
-  const acceptResponse = (message, remoteInfo) => {
-    if (remoteInfo.address !== host || remoteInfo.port !== port) {
-      return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
-    }
-    try {
-      return parseResponse(message);
-    } catch (error) {
-      return discard(error instanceof Error ? error.message : String(error));
+  return {
+    accept(message, remoteInfo) {
+      if (remoteInfo.address !== host || remoteInfo.port !== port) {
+        return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
+      }
+      try {
+        return parseResponse(message);
+      } catch (error) {
+        return discard(error instanceof Error ? error.message : String(error));
+      }
+    },
+    get discardSummary() {
+      return lastRejection ? `; discarded ${discarded} response(s), last: ${lastRejection}` : "";
     }
   };
+}
+async function executeRequestWithRetries(host, port, payload, timeoutMs, localPort, retryDelaysMs, expectedDeviceId, expectedParameters, signal, dependencies) {
+  const expectedCounts = getParameterCounts(expectedParameters);
+  const parseResponse = (message) => parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
+  const responseWindow = createResponseWindow(host, port, parseResponse);
   let lastError;
   for (const retryDelay of retryDelaysMs) {
     try {
@@ -329,7 +341,7 @@ async function executeRequestWithRetries(host, port, payload, timeoutMs, localPo
         payload,
         timeoutMs,
         localPort,
-        acceptResponse,
+        responseWindow,
         dependencies.bindRequestSocket,
         signal
       );
@@ -339,9 +351,6 @@ async function executeRequestWithRetries(host, port, payload, timeoutMs, localPo
       }
       lastError = error instanceof Error ? error : new Error(String(error));
     }
-  }
-  if (lastError && lastRejection) {
-    lastError.message += `; discarded ${discarded} response(s), last: ${lastRejection}`;
   }
   throw lastError != null ? lastError : new Error(`Unable to communicate with ${host}`);
 }
