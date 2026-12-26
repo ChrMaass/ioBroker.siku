@@ -67,10 +67,12 @@ speeds (0–3), hours (0–23) and minutes (0–59). Otherwise the last complete
 
 Before each edit the adapter reads the period alone, then with a second period chosen for
 the field being edited. If they disagree, it requests three periods and requires the last
-two readings to match. It then always reads the entire day. The selected period must match
-in all six bytes across three differently sized responses, so two delayed replies alone
-cannot authorize a write. Only the edited byte is replaced. No ioBroker defaults, pending
-edits or cached values supply the other bytes.
+two readings to match. The final request includes the entire target day and one period from
+each other weekday. Those six extra selectors change with each confirmation on that device,
+so a delayed reply to an earlier edit cannot pass just because it has the same size. All ten
+selectors must match, in any order. Only the target period is used, and all six of its bytes
+must agree across three differently sized responses. Only the edited byte is replaced.
+No ioBroker defaults, pending edits or cached values supply the other bytes.
 
 The last verified week or exact write echo can veto an edit, never authorize one. If the
 readings conflict with each other or that reference, the adapter **cancels the edit** and
@@ -78,8 +80,10 @@ tries to reload the week. A consistent external change can become the new refere
 next command. Check the refreshed schedule and submit a new edit if needed.
 
 Each write is sent once. A missing or invalid echo leaves the outcome uncertain, even if the
-device applied the change. The adapter never replays the command. The protocol has no
-transaction ID or atomic field updates, so avoid simultaneous edits from other apps.
+device applied the change. The adapter never replays the command. The selector sequence
+repeats after 4,096 confirmations per device and starts at a random position after restart.
+It is not a transaction ID. Field updates are not atomic, so avoid simultaneous edits from
+other apps.
 
 ## Device references
 

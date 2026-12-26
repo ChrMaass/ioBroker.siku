@@ -231,7 +231,7 @@ describe('SIKU schedule helpers', () => {
                     1,
                     parameters => {
                         const packet = scheduleResponse(parameters);
-                        if (parameters.length === 4) {
+                        if (parameters.length === 10) {
                             if (invalid === 'timeout') {
                                 return Promise.reject(new Error('timeout'));
                             }
@@ -250,6 +250,31 @@ describe('SIKU schedule helpers', () => {
         }
         await rejects(writer.writeField(deviceId, state, 1, read, unexpected), /last confirmed/);
         await writer.writeField(deviceId, state, 1, read, echo);
+    });
+
+    it('changes the confirmation set even after timeout or when editing another period of the same day', async () => {
+        const writer = new SikuScheduleWriter();
+        const signatures = new Set<string>();
+        const read = (
+            parameters: ReturnType<typeof buildScheduleReadRequests>,
+        ): Promise<ReturnType<typeof parsePacket>> => {
+            if (parameters.length === 10) {
+                const selectors = parameters.map(p => p.requestValue.toString('hex')).sort();
+                expect(new Set(selectors).size).to.equal(10);
+                const days = parameters.map(p => p.requestValue[0]).sort((a, b) => a - b);
+                expect(days).to.deep.equal([1, 2, 3, 4, 4, 4, 4, 5, 6, 7]);
+                signatures.add(selectors.join());
+                if (signatures.size === 1) {
+                    return Promise.reject(new Error('confirmation timeout'));
+                }
+            }
+            return Promise.resolve(scheduleResponse(parameters.slice().reverse()));
+        };
+        const state = 'schedule.thursday.p4.speed';
+        await rejects(writer.writeField(deviceId, state, 2, read, echo), /confirmation timeout/);
+        await writer.writeField(deviceId, state, 2, read, echo);
+        await writer.writeField(deviceId, 'schedule.thursday.p1.speed', 1, read, echo);
+        expect(signatures.size).to.equal(3);
     });
 
     it('does not replace a confirmed write with the first chunk of a failed week', async () => {
@@ -293,7 +318,7 @@ describe('SIKU schedule helpers', () => {
             parameters: ReturnType<typeof buildScheduleReadRequests>,
         ): Promise<ReturnType<typeof parsePacket>> => {
             reads.push(parameters.length);
-            if (dropDay && parameters.length === 4) {
+            if (dropDay && parameters.length === 10) {
                 return Promise.reject(new Error('day timeout'));
             }
             return Promise.resolve(scheduleResponse(parameters));
@@ -305,7 +330,7 @@ describe('SIKU schedule helpers', () => {
         dropDay = false;
         await writer.writeField(deviceId, state, 3, read, echo);
         await writer.writeField(deviceId, state, 2, read, echo);
-        expect(reads).to.deep.equal([1, 2, 4, 1, 2, 4, 1, 2, 4]);
+        expect(reads).to.deep.equal([1, 2, 10, 1, 2, 10, 1, 2, 10]);
     });
 
     it('exposes schedule state metadata for subscriptions and period selection', () => {

@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { SIKU_PARAMETER_SCHEDULE, SIKU_SCHEDULE_REFRESH_INTERVAL_MS, SikuFunction } from './siku-constants';
 import type { SikuRelativeStateUpdate } from './siku-state-mapping';
 import type { ParsedSikuPacket, SikuPacketEntry, SikuReadRequestEntry, SikuWriteRequestEntry } from './siku-protocol';
@@ -44,6 +45,8 @@ const SIKU_SCHEDULE_DAYS: readonly SikuScheduleDayDefinition[] = [
 ] as const;
 
 const SIKU_SCHEDULE_PERIODS = [1, 2, 3, 4] as const;
+// One of four periods on each of the six other days distinguishes 4^6 requests.
+const CONFIRMATION_VARIANTS = SIKU_SCHEDULE_PERIODS.length ** (SIKU_SCHEDULE_DAYS.length - 1);
 
 function buildScheduleStateDefinitions(): SikuScheduleStateDefinition[] {
     const definitions: SikuScheduleStateDefinition[] = [];
@@ -297,11 +300,33 @@ function periodKey(deviceId: string, value: Buffer): string {
     return `${deviceId}:${value[0]}/${value[1]}`;
 }
 
+// The device echoes selectors but has no request ID. Keep the whole target day
+// and encode a rolling request number as one valid period per other weekday.
+// The resulting set is independent of reply order and distinct from both week chunks.
+function confirmationRequests(target: ScheduleReadRequest, sequence: number): ScheduleReadRequest[] {
+    const [day, period] = target.requestValue;
+    const requests = [target];
+    for (const { number } of SIKU_SCHEDULE_DAYS) {
+        if (number === day) {
+            for (const other of SIKU_SCHEDULE_PERIODS) {
+                if (other !== period) {
+                    requests.push(periodRequest(day, other));
+                }
+            }
+        } else {
+            requests.push(periodRequest(number, SIKU_SCHEDULE_PERIODS[sequence % SIKU_SCHEDULE_PERIODS.length]));
+            sequence = Math.floor(sequence / SIKU_SCHEDULE_PERIODS.length);
+        }
+    }
+    return requests;
+}
+
 /** One writer per adapter. Only the device queue may access a device's periods. */
 export class SikuScheduleWriter {
     // A confirmed period can veto a write, never supply bytes for one. In particular,
     // do not use ioBroker defaults (q=32), queued edits or an earlier adapter run.
     private readonly references = new Map<string, Buffer | 'unconfirmed'>();
+    private readonly nextConfirmation = new Map<string, number>();
 
     public async readWeek(deviceId: string, read: ReadSchedule): Promise<ParsedSikuPacket[]> {
         // Update the veto only after BOTH chunks passed validation, while still
@@ -316,17 +341,18 @@ export class SikuScheduleWriter {
     }
 
     private async verifyAgainstDayAndReference(
-        key: string,
+        deviceId: string,
         target: ScheduleReadRequest,
         bytes: Buffer,
         read: ReadSchedule,
     ): Promise<void> {
-        // A → B → A reuses both A selectors. Even a pair matching the last echo
-        // can predate an external edit. Always require a third independent shape,
-        // whether or not a poll or recovery has already observed that change.
+        // A → B → A can replay an entire set of responses. Advance before sending,
+        // even on failure. Randomize the starting point to avoid a fixed restart sequence.
+        const sequence = this.nextConfirmation.get(deviceId) ?? randomInt(CONFIRMATION_VARIANTS);
+        this.nextConfirmation.set(deviceId, (sequence + 1) % CONFIRMATION_VARIANTS);
+        const checked = await readTargetPeriod(confirmationRequests(target, sequence), read);
         const [day, period] = target.requestValue;
-        const others = SIKU_SCHEDULE_PERIODS.filter(number => number !== period);
-        const checked = await readTargetPeriod([target, ...others.map(number => periodRequest(day, number))], read);
+        const key = periodKey(deviceId, bytes);
         const last = this.references.get(key);
         if (!checked.equals(bytes)) {
             const reason = last === 'unconfirmed' ? ' after unconfirmed write' : '';
@@ -357,9 +383,9 @@ export class SikuScheduleWriter {
         const replacement = validateScheduleInteger(value, field);
         const target = periodRequest(dayNumber, periodNumber);
         const bytes = await readMatchingPair(target, field, readPeriod);
-        const key = periodKey(deviceId, bytes);
-        await this.verifyAgainstDayAndReference(key, target, bytes, readPeriod);
+        await this.verifyAgainstDayAndReference(deviceId, target, bytes, readPeriod);
 
+        const key = periodKey(deviceId, bytes);
         bytes[SCHEDULE_FIELDS[field].offset] = replacement;
         // The device may apply the write even if the request times out or the
         // echo fails validation. Only an exact echo or a verified week replaces it.

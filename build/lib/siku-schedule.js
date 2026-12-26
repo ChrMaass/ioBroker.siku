@@ -32,6 +32,7 @@ __export(siku_schedule_exports, {
   shouldRefreshSchedule: () => shouldRefreshSchedule
 });
 module.exports = __toCommonJS(siku_schedule_exports);
+var import_node_crypto = require("node:crypto");
 var import_siku_constants = require("./siku-constants");
 const SCHEDULE_FIELDS = {
   speed: { offset: 2, max: 3, name: "Schedule speed" },
@@ -48,6 +49,7 @@ const SIKU_SCHEDULE_DAYS = [
   { key: "sunday", number: 7, name: "Sunday" }
 ];
 const SIKU_SCHEDULE_PERIODS = [1, 2, 3, 4];
+const CONFIRMATION_VARIANTS = SIKU_SCHEDULE_PERIODS.length ** (SIKU_SCHEDULE_DAYS.length - 1);
 function buildScheduleStateDefinitions() {
   const definitions = [];
   for (const day of SIKU_SCHEDULE_DAYS) {
@@ -230,10 +232,28 @@ async function readMatchingPair(target, field, read) {
 function periodKey(deviceId, value) {
   return `${deviceId}:${value[0]}/${value[1]}`;
 }
+function confirmationRequests(target, sequence) {
+  const [day, period] = target.requestValue;
+  const requests = [target];
+  for (const { number } of SIKU_SCHEDULE_DAYS) {
+    if (number === day) {
+      for (const other of SIKU_SCHEDULE_PERIODS) {
+        if (other !== period) {
+          requests.push(periodRequest(day, other));
+        }
+      }
+    } else {
+      requests.push(periodRequest(number, SIKU_SCHEDULE_PERIODS[sequence % SIKU_SCHEDULE_PERIODS.length]));
+      sequence = Math.floor(sequence / SIKU_SCHEDULE_PERIODS.length);
+    }
+  }
+  return requests;
+}
 class SikuScheduleWriter {
   // A confirmed period can veto a write, never supply bytes for one. In particular,
   // do not use ioBroker defaults (q=32), queued edits or an earlier adapter run.
   references = /* @__PURE__ */ new Map();
+  nextConfirmation = /* @__PURE__ */ new Map();
   async readWeek(deviceId, read) {
     const packets = await readCompleteSchedulePackets(read);
     for (const packet of packets) {
@@ -243,10 +263,13 @@ class SikuScheduleWriter {
     }
     return packets;
   }
-  async verifyAgainstDayAndReference(key, target, bytes, read) {
+  async verifyAgainstDayAndReference(deviceId, target, bytes, read) {
+    var _a;
+    const sequence = (_a = this.nextConfirmation.get(deviceId)) != null ? _a : (0, import_node_crypto.randomInt)(CONFIRMATION_VARIANTS);
+    this.nextConfirmation.set(deviceId, (sequence + 1) % CONFIRMATION_VARIANTS);
+    const checked = await readTargetPeriod(confirmationRequests(target, sequence), read);
     const [day, period] = target.requestValue;
-    const others = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
-    const checked = await readTargetPeriod([target, ...others.map((number) => periodRequest(day, number))], read);
+    const key = periodKey(deviceId, bytes);
     const last = this.references.get(key);
     if (!checked.equals(bytes)) {
       const reason = last === "unconfirmed" ? " after unconfirmed write" : "";
@@ -266,8 +289,8 @@ class SikuScheduleWriter {
     const replacement = validateScheduleInteger(value, field);
     const target = periodRequest(dayNumber, periodNumber);
     const bytes = await readMatchingPair(target, field, readPeriod);
+    await this.verifyAgainstDayAndReference(deviceId, target, bytes, readPeriod);
     const key = periodKey(deviceId, bytes);
-    await this.verifyAgainstDayAndReference(key, target, bytes, readPeriod);
     bytes[SCHEDULE_FIELDS[field].offset] = replacement;
     this.references.set(key, "unconfirmed");
     const response = await writePeriod({ parameter: import_siku_constants.SIKU_PARAMETER_SCHEDULE, value: bytes });
