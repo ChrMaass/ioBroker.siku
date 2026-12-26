@@ -8,6 +8,9 @@ import {
     SIKU_DISCOVERY_MAX_PASSWORDS,
     SIKU_DISCOVERY_TIMEOUT_MS,
     SIKU_PARAMETER_DEVICE_ID,
+    SIKU_PARAMETER_RTC_TIME,
+    SIKU_PARAMETER_RTC_CALENDAR,
+    SIKU_TIME_CHECK_PARAMETERS,
     SIKU_PARAMETER_DEVICE_TYPE,
     SIKU_REQUEST_RETRY_DELAYS_MS,
     SIKU_REQUEST_TIMEOUT_MS,
@@ -22,6 +25,7 @@ import {
     parsePacket,
     toHex,
 } from './siku-protocol';
+import { decodeRtcSnapshot, encodeRtcCalendar, encodeRtcTime } from './siku-time';
 import type { ParsedSikuPacket, SikuReadRequestEntry, SikuWriteRequestEntry } from './siku-protocol';
 
 export interface SikuDiscoveredDevice {
@@ -446,6 +450,8 @@ function normalizeWriteValue(value: SikuWriteRequestEntry['value']): Buffer {
     return Buffer.from(value);
 }
 
+class RtcTimeEchoMismatch extends Error {}
+
 function validateWriteEcho(packet: ParsedSikuPacket, parameters: readonly SikuWriteRequestEntry[], host: string): void {
     for (const parameter of parameters) {
         const entry = packet.entries.find(responseEntry => responseEntry.parameter === parameter.parameter);
@@ -462,7 +468,8 @@ function validateWriteEcho(packet: ParsedSikuPacket, parameters: readonly SikuWr
 
         const expectedValue = normalizeWriteValue(parameter.value);
         if (!entry.value.equals(expectedValue)) {
-            throw new Error(
+            const EchoError = parameter.parameter === SIKU_PARAMETER_RTC_TIME ? RtcTimeEchoMismatch : Error;
+            throw new EchoError(
                 `Write response mismatch for parameter 0x${parameter.parameter.toString(16).padStart(4, '0')} from ${host}`,
             );
         }
@@ -587,6 +594,54 @@ export async function writeDevicePacket(
 
     validateWriteEcho(packet, options.parameters, options.host);
     return packet;
+}
+
+/**
+ * Set the clock inside the network queue. A ticking clock may echo a different second.
+ *
+ * @param options - Device and transport settings
+ * @param dependencies - Network dependencies for tests
+ * @param now - Local reference clock
+ */
+export async function synchronizeRtc(
+    options: Omit<SikuWriteDeviceOptions, 'parameters'>,
+    dependencies: SikuNetworkDependencies = {},
+    now: () => Date = () => new Date(),
+): Promise<Date> {
+    const target = now();
+    try {
+        await writeDevicePacket(
+            {
+                ...options,
+                parameters: [
+                    { parameter: SIKU_PARAMETER_RTC_TIME, value: encodeRtcTime(target) },
+                    { parameter: SIKU_PARAMETER_RTC_CALENDAR, value: encodeRtcCalendar(target) },
+                ],
+            },
+            dependencies,
+        );
+    } catch (error) {
+        if (!(error instanceof RtcTimeEchoMismatch)) {
+            throw error;
+        }
+        const packet = await readDevicePacket(
+            {
+                ...options,
+                retryDelaysMs: [0],
+                parameters: SIKU_TIME_CHECK_PARAMETERS.map(parameter => ({ parameter })),
+            },
+            dependencies,
+        );
+        const snapshot = decodeRtcSnapshot(packet);
+        const reference = now();
+        if (
+            !snapshot.calendarValue.equals(encodeRtcCalendar(reference)) ||
+            Math.abs(snapshot.deviceDate.getTime() - reference.getTime()) > 2000
+        ) {
+            throw error;
+        }
+    }
+    return target;
 }
 
 /**

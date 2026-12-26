@@ -9,6 +9,7 @@ import {
     parseDiscoveryResponse,
     readDevicePacket,
     sendWriteOnlyDevicePacket,
+    synchronizeRtc,
     writeDevicePacket,
 } from './siku-network';
 
@@ -610,6 +611,57 @@ describe('SIKU network helpers', () => {
         expect(packet.functionCode).to.equal(SikuFunction.Response);
         expect(packet.entries.map(entry => entry.parameter)).to.deep.equal([0x006f, 0x0070]);
     });
+
+    for (const [second, day, success] of [
+        [3, 17, true],
+        [4, 17, true],
+        [20, 17, false],
+        [3, 18, false],
+    ] as const) {
+        it(`verifies RTC echo by reading back second ${second}, day ${day}`, async () => {
+            const deviceId = '001800354353530B';
+            const calls: number[] = [];
+            const target = new Date(2026, 3, 17, 5, 4, 3);
+            let result: Date | undefined;
+            try {
+                result = await synchronizeRtc(
+                    { host: 'localhost', deviceId, password: '1111' },
+                    {
+                        requestOnce: (_host, _port, payload) => {
+                            calls.push(parsePacket(payload).functionCode);
+                            return Promise.resolve(
+                                buildPacket(
+                                    Buffer.from(deviceId),
+                                    '1111',
+                                    SikuFunction.Response,
+                                    Buffer.from([
+                                        0xfe,
+                                        3,
+                                        0x6f,
+                                        calls.length === 1 ? 5 : second,
+                                        4,
+                                        5,
+                                        0xfe,
+                                        4,
+                                        0x70,
+                                        calls.length === 1 ? 17 : day,
+                                        5,
+                                        4,
+                                        26,
+                                    ]),
+                                ),
+                            );
+                        },
+                    },
+                    () => target,
+                );
+            } catch (error) {
+                expect(String(error)).to.contain('mismatch');
+            }
+            expect(calls).to.deep.equal([SikuFunction.ReadWrite, SikuFunction.Read]);
+            expect(result).to.equal(success ? target : undefined);
+        });
+    }
 
     it('rejects write responses that do not echo the requested values', async () => {
         let thrownError: Error | undefined;

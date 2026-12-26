@@ -12,8 +12,6 @@ import {
     SIKU_DEFAULT_BROADCAST_ADDRESS,
     SIKU_DEFAULT_PASSWORD,
     SIKU_DIAGNOSTIC_ERROR_MAX_LENGTH,
-    SIKU_PARAMETER_RTC_CALENDAR,
-    SIKU_PARAMETER_RTC_TIME,
     SIKU_RUNTIME_POLL_PARAMETERS,
     SIKU_TIME_CHECK_BUSY_RETRY_MS,
     SIKU_TIME_CHECK_PARAMETERS,
@@ -24,7 +22,13 @@ import {
     normalizeReadDeviceMessagePayload,
     normalizeSyncTimeDeviceMessagePayload,
 } from './lib/siku-message-validation';
-import { discoverDevices, readDevicePacket, sendWriteOnlyDevicePacket, writeDevicePacket } from './lib/siku-network';
+import {
+    discoverDevices,
+    readDevicePacket,
+    sendWriteOnlyDevicePacket,
+    writeDevicePacket,
+    synchronizeRtc,
+} from './lib/siku-network';
 import { formatLocalTimestamp, getLocalizedModeLabel } from './lib/siku-display';
 import {
     normalizeDevicePasswordRegistry,
@@ -54,7 +58,7 @@ import {
     SIKU_WRITABLE_STATE_IDS,
 } from './lib/siku-state-mapping';
 import { toHex } from './lib/siku-protocol';
-import { calculateClockDriftSeconds, decodeRtcSnapshot, encodeRtcCalendar, encodeRtcTime } from './lib/siku-time';
+import { calculateClockDriftSeconds, decodeRtcSnapshot } from './lib/siku-time';
 import { getPollIntervalMs, getTimeCheckIntervalMs, getTimeSyncThresholdSec } from './lib/siku-timer';
 import { getNextTimeCheckDelayMs } from './lib/siku-time-scheduler';
 import { SikuOperationCoordinator } from './lib/siku-operation-queue';
@@ -991,19 +995,9 @@ class Siku extends utils.Adapter {
                 };
             }
 
-            const syncDate = new Date();
-            await this.enqueueDeviceOperation(device.id, async () =>
+            const syncDate = await this.enqueueDeviceOperation(device.id, async () =>
                 this.enqueueNetworkOperation(signal =>
-                    writeDevicePacket({
-                        host: device.host,
-                        deviceId: device.id,
-                        password: device.password,
-                        parameters: [
-                            { parameter: SIKU_PARAMETER_RTC_TIME, value: encodeRtcTime(syncDate) },
-                            { parameter: SIKU_PARAMETER_RTC_CALENDAR, value: encodeRtcCalendar(syncDate) },
-                        ],
-                        signal,
-                    }),
+                    synchronizeRtc({ host: device.host, deviceId: device.id, password: device.password, signal }),
                 ),
             );
             const syncedAtIso = syncDate.toISOString();
