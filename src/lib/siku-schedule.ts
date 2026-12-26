@@ -268,8 +268,8 @@ async function readTargetPeriod(requests: ScheduleReadRequest[], read: ReadSched
 
 // A delayed reply to a previous edit can match the same day and period. Vary the
 // number of selectors so one such datagram cannot also confirm its own old value.
-// Only two consecutive identical six-byte snapshots authorize a full-period write.
-async function readConfirmedPeriod(
+// The matching pair is only a candidate. It still needs an independent day read.
+async function readMatchingPair(
     target: ScheduleReadRequest,
     field: SikuScheduleField,
     read: ReadSchedule,
@@ -293,43 +293,52 @@ async function readConfirmedPeriod(
     throw new Error(`Conflicting schedule responses for period ${day}/${period}; write cancelled`);
 }
 
+function periodKey(deviceId: string, value: Buffer): string {
+    return `${deviceId}:${value[0]}/${value[1]}`;
+}
+
 /** One writer per adapter. Only the device queue may access a device's periods. */
 export class SikuScheduleWriter {
     // A confirmed period can veto a write, never supply bytes for one. In particular,
     // do not use ioBroker defaults (q=32), queued edits or an earlier adapter run.
     private readonly references = new Map<string, Buffer | 'unconfirmed'>();
 
-    private async checkReference(
+    public async readWeek(deviceId: string, read: ReadSchedule): Promise<ParsedSikuPacket[]> {
+        // Update the veto only after BOTH chunks passed validation, while still
+        // in the device queue. A poll and a recovery must have the same effect.
+        const packets = await readCompleteSchedulePackets(read);
+        for (const packet of packets) {
+            for (const { value } of packet.entries) {
+                this.references.set(periodKey(deviceId, value), Buffer.from(value));
+            }
+        }
+        return packets;
+    }
+
+    private async verifyAgainstDayAndReference(
         key: string,
         target: ScheduleReadRequest,
         bytes: Buffer,
         read: ReadSchedule,
     ): Promise<void> {
-        const last = this.references.get(key);
-        if (last === undefined || (last !== 'unconfirmed' && last.equals(bytes))) {
-            return;
-        }
-
-        // A → B → A reuses both A selectors. A full day has a different response
-        // shape from every edit read and from either weekly recovery chunk.
+        // A → B → A reuses both A selectors. Even a pair matching the last echo
+        // can predate an external edit. Always require a third independent shape,
+        // whether or not a poll or recovery has already observed that change.
         const [day, period] = target.requestValue;
         const others = SIKU_SCHEDULE_PERIODS.filter(number => number !== period);
         const checked = await readTargetPeriod([target, ...others.map(number => periodRequest(day, number))], read);
-        if (last === 'unconfirmed') {
-            // A lost echo invalidates even a matching older reference. Only a NEW
-            // command with independent corroboration may proceed.
-            if (!checked.equals(bytes)) {
-                throw new Error(`Conflicting schedule responses for period ${day}/${period} after unconfirmed write`);
-            }
-            return;
+        const last = this.references.get(key);
+        if (!checked.equals(bytes)) {
+            const reason = last === 'unconfirmed' ? ' after unconfirmed write' : '';
+            throw new Error(`Conflicting schedule responses for period ${day}/${period}${reason}; write cancelled`);
         }
 
         // A conflict with a known reference always cancels this edit. Corroborate
         // a legitimate external change for the next command, never replay this one.
-        if (checked.equals(bytes)) {
+        if (last && last !== 'unconfirmed' && !last.equals(checked)) {
             this.references.set(key, Buffer.from(checked));
+            throw new Error(`Schedule period ${day}/${period} differs from last confirmed value; write cancelled`);
         }
-        throw new Error(`Schedule period ${day}/${period} differs from last confirmed value; write cancelled`);
     }
 
     public async writeField(
@@ -347,13 +356,13 @@ export class SikuScheduleWriter {
         const { dayNumber, periodNumber, field } = definition;
         const replacement = validateScheduleInteger(value, field);
         const target = periodRequest(dayNumber, periodNumber);
-        const bytes = await readConfirmedPeriod(target, field, readPeriod);
-        const key = `${deviceId}:${dayNumber}/${periodNumber}`;
-        await this.checkReference(key, target, bytes, readPeriod);
+        const bytes = await readMatchingPair(target, field, readPeriod);
+        const key = periodKey(deviceId, bytes);
+        await this.verifyAgainstDayAndReference(key, target, bytes, readPeriod);
 
         bytes[SCHEDULE_FIELDS[field].offset] = replacement;
         // The device may apply the write even if the request times out or the
-        // echo fails validation. Keep the marker until an exact echo replaces it.
+        // echo fails validation. Only an exact echo or a verified week replaces it.
         this.references.set(key, 'unconfirmed');
         const response = await writePeriod({ parameter: SIKU_PARAMETER_SCHEDULE, value: bytes });
         validateScheduleResponse(response, [target]);

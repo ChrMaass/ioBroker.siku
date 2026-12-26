@@ -65,26 +65,21 @@ The adapter refreshes the week only when the device returns all 28 periods exact
 speeds (0–3), hours (0–23) and minutes (0–59). Otherwise the last complete schedule and
 `diagnostics.lastScheduleRead` stay unchanged, and the next poll retries the refresh.
 
-Each edit reads the selected period twice, first alone and then with another period of the same
-day. The different response sizes prevent a single delayed UDP reply from confirming stale data.
-Speed, hour and minute edits use different companion periods so a delayed confirmation for one
-field cannot authorize an edit to another field of the same period. If the readings disagree,
-a third read requests three periods. The last two readings of the selected period must match
-byte for byte. Otherwise the adapter sends no write command and tries to reload the week.
-Only the edited field is replaced. The adapter sends the full period once, without retrying a
-write after a lost echo. It never uses ioBroker defaults, queued edits or cached values to fill
-in the other fields.
+Before each edit the adapter reads the period alone, then with a second period chosen for
+the field being edited. If they disagree, it requests three periods and requires the last
+two readings to match. It then always reads the entire day. The selected period must match
+in all six bytes across three differently sized responses, so two delayed replies alone
+cannot authorize a write. Only the edited byte is replaced. No ioBroker defaults, pending
+edits or cached values supply the other bytes.
 
-After a confirmed write, the adapter remembers the six bytes for that device and period until
-restart. If a later edit reads a different value, the adapter **cancels the edit**, checks all
-four periods of that day and tries to reload the week. If the day confirms an external change,
-the adapter accepts it as the new reference for the next command.
+The last verified week or exact write echo can veto an edit, never authorize one. If the
+readings conflict with each other or that reference, the adapter **cancels the edit** and
+tries to reload the week. A consistent external change can become the new reference for the
+next command. Check the refreshed schedule and submit a new edit if needed.
 
-If a write has no valid echo, the device may still have applied it. The next edit of that
-period needs an additional matching read of the entire day, even after a successful weekly
-reload. Check the refreshed schedule and submit a new edit if needed. No cancelled edit is
-replayed. The protocol has no transaction ID or atomic field updates, so avoid simultaneous
-edits from other apps.
+Each write is sent once. A missing or invalid echo leaves the outcome uncertain, even if the
+device applied the change. The adapter never replays the command. The protocol has no
+transaction ID or atomic field updates, so avoid simultaneous edits from other apps.
 
 ## Device references
 

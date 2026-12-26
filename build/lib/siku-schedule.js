@@ -212,7 +212,7 @@ async function readTargetPeriod(requests, read) {
   const target = requests[0].requestValue;
   return packet.entries.find((entry) => entry.value.subarray(0, 2).equals(target)).value;
 }
-async function readConfirmedPeriod(target, field, read) {
+async function readMatchingPair(target, field, read) {
   const [day, period] = target.requestValue;
   const [a, b, c] = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
   const companions = { speed: [a, b], endHour: [b, c], endMinute: [c, a] }[field];
@@ -227,28 +227,35 @@ async function readConfirmedPeriod(target, field, read) {
   }
   throw new Error(`Conflicting schedule responses for period ${day}/${period}; write cancelled`);
 }
+function periodKey(deviceId, value) {
+  return `${deviceId}:${value[0]}/${value[1]}`;
+}
 class SikuScheduleWriter {
   // A confirmed period can veto a write, never supply bytes for one. In particular,
   // do not use ioBroker defaults (q=32), queued edits or an earlier adapter run.
   references = /* @__PURE__ */ new Map();
-  async checkReference(key, target, bytes, read) {
-    const last = this.references.get(key);
-    if (last === void 0 || last !== "unconfirmed" && last.equals(bytes)) {
-      return;
+  async readWeek(deviceId, read) {
+    const packets = await readCompleteSchedulePackets(read);
+    for (const packet of packets) {
+      for (const { value } of packet.entries) {
+        this.references.set(periodKey(deviceId, value), Buffer.from(value));
+      }
     }
+    return packets;
+  }
+  async verifyAgainstDayAndReference(key, target, bytes, read) {
     const [day, period] = target.requestValue;
     const others = SIKU_SCHEDULE_PERIODS.filter((number) => number !== period);
     const checked = await readTargetPeriod([target, ...others.map((number) => periodRequest(day, number))], read);
-    if (last === "unconfirmed") {
-      if (!checked.equals(bytes)) {
-        throw new Error(`Conflicting schedule responses for period ${day}/${period} after unconfirmed write`);
-      }
-      return;
+    const last = this.references.get(key);
+    if (!checked.equals(bytes)) {
+      const reason = last === "unconfirmed" ? " after unconfirmed write" : "";
+      throw new Error(`Conflicting schedule responses for period ${day}/${period}${reason}; write cancelled`);
     }
-    if (checked.equals(bytes)) {
+    if (last && last !== "unconfirmed" && !last.equals(checked)) {
       this.references.set(key, Buffer.from(checked));
+      throw new Error(`Schedule period ${day}/${period} differs from last confirmed value; write cancelled`);
     }
-    throw new Error(`Schedule period ${day}/${period} differs from last confirmed value; write cancelled`);
   }
   async writeField(deviceId, relativeId, value, readPeriod, writePeriod) {
     const definition = getScheduleStateDefinition(relativeId);
@@ -258,9 +265,9 @@ class SikuScheduleWriter {
     const { dayNumber, periodNumber, field } = definition;
     const replacement = validateScheduleInteger(value, field);
     const target = periodRequest(dayNumber, periodNumber);
-    const bytes = await readConfirmedPeriod(target, field, readPeriod);
-    const key = `${deviceId}:${dayNumber}/${periodNumber}`;
-    await this.checkReference(key, target, bytes, readPeriod);
+    const bytes = await readMatchingPair(target, field, readPeriod);
+    const key = periodKey(deviceId, bytes);
+    await this.verifyAgainstDayAndReference(key, target, bytes, readPeriod);
     bytes[SCHEDULE_FIELDS[field].offset] = replacement;
     this.references.set(key, "unconfirmed");
     const response = await writePeriod({ parameter: import_siku_constants.SIKU_PARAMETER_SCHEDULE, value: bytes });

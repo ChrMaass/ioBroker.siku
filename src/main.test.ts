@@ -164,7 +164,11 @@ describe('SIKU schedule synchronization', () => {
     });
 
     it('reads the target period instead of using acknowledged q=32 defaults for sibling fields', async () => {
-        const { adapter, states } = setup(response(first[0]), response(first[3], first[0]));
+        const { adapter, states } = setup(
+            response(first[0]),
+            response(first[3], first[0]),
+            response(...first.slice(0, 4).reverse()),
+        );
         const expected = Buffer.from([1, 1, 2, 0, 30, 8]);
 
         await adapter.onStateChange(`${stateId}.endMinute`, { val: 30, ack: false });
@@ -209,6 +213,8 @@ describe('SIKU schedule synchronization', () => {
         lostEchoes: number[] = [],
     ): {
         edit: (field: string, val: number) => Promise<void>;
+        setExternalHour: (hour: number) => void;
+        poll: () => Promise<boolean>;
         states: Map<string, ioBroker.StateValue>;
         writes: Buffer[];
     } {
@@ -241,7 +247,8 @@ describe('SIKU schedule synchronization', () => {
                     firstReplies.set(entries.length, fresh);
                 }
                 const old = firstReplies.get(entries.length);
-                if (writes.length === afterWrites && old && entries.length <= delayedReplies) {
+                if (writes.length === afterWrites && old && delayedReplies > 0) {
+                    delayedReplies--;
                     firstReplies.delete(entries.length);
                     this.emit('message', old, { address, port });
                 }
@@ -254,14 +261,22 @@ describe('SIKU schedule synchronization', () => {
         }
 
         const sockets = { bindRequestSocket: () => Promise.resolve(new PeriodSocket()) };
-        readPacket.mock.mockImplementation(options => readDevicePacket(options, sockets));
+        readPacket.mock.mockImplementation(options =>
+            options.parameters[0].parameter === SIKU_PARAMETER_SCHEDULE
+                ? readDevicePacket(options, sockets)
+                : Promise.resolve(response()),
+        );
         writePacket.mock.mockImplementation(options => {
             const timeoutMs = lostEchoes.includes(writes.length + 1) ? 5 : options.timeoutMs;
             return writeDevicePacket({ ...options, timeoutMs }, sockets);
         });
         const edit = (field: string, val: number): Promise<void> =>
             adapter.onStateChange(`${stateId}.${field}`, { val, ack: false });
-        return { edit, states, writes };
+        const setExternalHour = (hour: number): void => {
+            current = Buffer.from(current);
+            current[5] = hour;
+        };
+        return { edit, setExternalHour, poll: () => adapter.pollSingleDevice(device, 'startup'), states, writes };
     }
 
     async function editAdjacentFields(
@@ -286,7 +301,7 @@ describe('SIKU schedule synchronization', () => {
                 Buffer.from([1, 1, 3, 0xab, 15, 9]),
             ]);
             expect(readPacket.mock.calls.map(call => call.arguments[0].parameters.length)).to.deep.equal(
-                delayedReplies ? [1, 2, 1, 2, 3] : [1, 2, 1, 2],
+                delayedReplies ? [1, 2, 4, 1, 2, 3, 4] : [1, 2, 4, 1, 2, 4],
             );
         });
     }
@@ -316,9 +331,9 @@ describe('SIKU schedule synchronization', () => {
             expect(states.get(`${prefix}.schedule.monday.p1.speed`)).to.equal(delayedReplies === 2 ? 3 : 2);
             if (delayedReplies === 2) {
                 expect(readPacket.mock.calls.map(call => call.arguments[0].parameters.length)).to.deep.equal([
-                    1, 2, 1, 2, 1, 2, 4, 16, 12,
+                    1, 2, 4, 1, 2, 4, 1, 2, 4, 16, 12,
                 ]);
-                expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain('last confirmed');
+                expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain('Conflicting schedule responses');
                 expect(states.get(`${prefix}.diagnostics.lastScheduleRead`)).to.be.a('string');
             }
         });
@@ -373,7 +388,7 @@ describe('SIKU schedule synchronization', () => {
 
             await edit('speed', 2);
             expect(writes).to.have.lengthOf(count);
-            expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain('unconfirmed write');
+            expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain('Conflicting schedule responses');
             expect(states.get(`${prefix}.schedule.monday.p1.speed`)).to.equal(speed);
             expect(states.get(`${prefix}.schedule.monday.p1.endHour`)).to.equal(9);
 
@@ -382,6 +397,41 @@ describe('SIKU schedule synchronization', () => {
             expect(writes).to.have.lengthOf(count + 1);
             expect(writes.at(-1)).to.deep.equal(Buffer.from([1, 1, 2, 0xab, 15, 9]));
             expect(states.get(`${prefix}.diagnostics.lastError`)).to.equal('');
+        });
+    }
+
+    for (const [observation, copies] of [
+        ['poll', 2],
+        ['recovery', 2],
+        ['none', 2],
+        ['poll', 3],
+        ['recovery', 3],
+    ] as const) {
+        it(`preserves an external hour despite replies matching the last echo (${observation}, ${copies})`, async () => {
+            const { edit, setExternalHour, poll, states, writes } = simulatePeriod(copies, 2);
+            await edit('speed', 3);
+            await edit('speed', 1);
+            setExternalHour(9);
+            if (observation === 'poll') {
+                expect(await poll()).to.equal(true);
+            } else if (observation === 'recovery') {
+                await edit('speed', 4); // Invalid input: reload the week without a write.
+            }
+            if (observation !== 'none') {
+                expect(states.get(`${prefix}.diagnostics.lastScheduleRead`)).to.be.a('string');
+                expect(states.get(`${prefix}.schedule.monday.p1.endHour`)).to.equal(9);
+            }
+
+            await edit('speed', 2);
+            expect(writes).to.have.lengthOf(2);
+            expect(states.get(`${prefix}.schedule.monday.p1.speed`)).to.equal(1);
+            expect(states.get(`${prefix}.schedule.monday.p1.endHour`)).to.equal(9);
+            expect(states.get(`${prefix}.diagnostics.lastError`)).to.contain(
+                copies === 2 ? 'Conflicting schedule responses' : 'last confirmed',
+            );
+            await edit('speed', 2);
+            expect(writes).to.have.lengthOf(3);
+            expect(writes.at(-1)).to.deep.equal(Buffer.from([1, 1, 2, 0xab, 15, 9]));
         });
     }
 

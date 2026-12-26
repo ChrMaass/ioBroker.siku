@@ -222,7 +222,7 @@ describe('SIKU schedule helpers', () => {
         for (const [invalid, diagnostic] of [
             ['timeout', /timeout/],
             ['missing', /Incomplete schedule response/],
-            ['disagreement', /last confirmed/],
+            ['disagreement', /Conflicting schedule responses/],
         ] as const) {
             await rejects(
                 writer.writeField(
@@ -250,6 +250,28 @@ describe('SIKU schedule helpers', () => {
         }
         await rejects(writer.writeField(deviceId, state, 1, read, unexpected), /last confirmed/);
         await writer.writeField(deviceId, state, 1, read, echo);
+    });
+
+    it('does not replace a confirmed write with the first chunk of a failed week', async () => {
+        const writer = new SikuScheduleWriter();
+        const state = 'schedule.monday.p1.speed';
+        const read = (
+            parameters: ReturnType<typeof buildScheduleReadRequests>,
+        ): Promise<ReturnType<typeof parsePacket>> => Promise.resolve(scheduleResponse(parameters));
+        await writer.writeField(deviceId, state, 2, read, echo);
+        await rejects(
+            writer.readWeek(deviceId, parameters =>
+                parameters[0].requestValue[0] === 1
+                    ? read(parameters)
+                    : Promise.reject(new Error('second chunk failed')),
+            ),
+            /second chunk failed/,
+        );
+        // All three reads say 3, but the incomplete week must not have replaced the echo of 2.
+        await rejects(
+            writer.writeField(deviceId, state, 1, read, () => fail('unexpected write')),
+            /last confirmed/,
+        );
     });
 
     it('requires an independent day after an invalid echo, even if a previous day check failed', async () => {
@@ -283,7 +305,7 @@ describe('SIKU schedule helpers', () => {
         dropDay = false;
         await writer.writeField(deviceId, state, 3, read, echo);
         await writer.writeField(deviceId, state, 2, read, echo);
-        expect(reads).to.deep.equal([1, 2, 4, 1, 2, 4, 1, 2]);
+        expect(reads).to.deep.equal([1, 2, 4, 1, 2, 4, 1, 2, 4]);
     });
 
     it('exposes schedule state metadata for subscriptions and period selection', () => {

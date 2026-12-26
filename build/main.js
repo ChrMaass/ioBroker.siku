@@ -594,19 +594,7 @@ class Siku extends utils.Adapter {
           let scheduleReadError2;
           if (refreshSchedule) {
             try {
-              schedulePackets2.push(
-                ...await (0, import_siku_schedule.readCompleteSchedulePackets)(
-                  (parameters) => this.enqueueNetworkOperation(
-                    (signal) => (0, import_siku_network.readDevicePacket)({
-                      host: device.host,
-                      deviceId: device.id,
-                      password: device.password,
-                      parameters,
-                      signal
-                    })
-                  )
-                )
-              );
+              schedulePackets2.push(...await this.readSchedulePackets(device));
             } catch (error) {
               scheduleReadError2 = error.message;
             }
@@ -1099,6 +1087,22 @@ class Siku extends utils.Adapter {
       fullStateId: `${this.namespace}.${relativeNamespaceId}`
     };
   }
+  // Both poll and recovery call this inside the device queue so a later
+  // edit cannot overtake the verified week or install an older reference.
+  async readSchedulePackets(device) {
+    return this.scheduleWriter.readWeek(
+      device.id,
+      (parameters) => this.enqueueNetworkOperation(
+        (signal) => (0, import_siku_network.readDevicePacket)({
+          host: device.host,
+          deviceId: device.id,
+          password: device.password,
+          parameters,
+          signal
+        })
+      )
+    );
+  }
   /**
    * Restore the displayed week from hardware after a failed write.
    *
@@ -1109,20 +1113,7 @@ class Siku extends utils.Adapter {
       return;
     }
     try {
-      const packets = await this.enqueueDeviceOperation(
-        device.id,
-        async () => (0, import_siku_schedule.readCompleteSchedulePackets)(
-          (parameters) => this.enqueueNetworkOperation(
-            (signal) => (0, import_siku_network.readDevicePacket)({
-              host: device.host,
-              deviceId: device.id,
-              password: device.password,
-              parameters,
-              signal
-            })
-          )
-        )
-      );
+      const packets = await this.enqueueDeviceOperation(device.id, () => this.readSchedulePackets(device));
       for (const packet of packets) {
         await this.applyMappedStateUpdates(device, (0, import_siku_schedule.decodeScheduleUpdates)(packet));
       }

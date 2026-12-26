@@ -38,7 +38,6 @@ import {
 import {
     decodeScheduleUpdates,
     isScheduleStateId,
-    readCompleteSchedulePackets,
     shouldRefreshSchedule,
     SIKU_SCHEDULE_WRITABLE_STATE_IDS,
     SikuScheduleWriter,
@@ -731,19 +730,7 @@ class Siku extends utils.Adapter {
 
                     if (refreshSchedule) {
                         try {
-                            schedulePackets.push(
-                                ...(await readCompleteSchedulePackets(parameters =>
-                                    this.enqueueNetworkOperation(signal =>
-                                        readDevicePacket({
-                                            host: device.host,
-                                            deviceId: device.id,
-                                            password: device.password,
-                                            parameters,
-                                            signal,
-                                        }),
-                                    ),
-                                )),
-                            );
+                            schedulePackets.push(...(await this.readSchedulePackets(device)));
                         } catch (error) {
                             scheduleReadError = (error as Error).message;
                         }
@@ -1317,6 +1304,22 @@ class Siku extends utils.Adapter {
         };
     }
 
+    // Both poll and recovery call this inside the device queue so a later
+    // edit cannot overtake the verified week or install an older reference.
+    private async readSchedulePackets(device: SikuRuntimeDeviceConfig): Promise<ParsedSikuPacket[]> {
+        return this.scheduleWriter.readWeek(device.id, parameters =>
+            this.enqueueNetworkOperation(signal =>
+                readDevicePacket({
+                    host: device.host,
+                    deviceId: device.id,
+                    password: device.password,
+                    parameters,
+                    signal,
+                }),
+            ),
+        );
+    }
+
     /**
      * Restore the displayed week from hardware after a failed write.
      *
@@ -1328,19 +1331,7 @@ class Siku extends utils.Adapter {
         }
 
         try {
-            const packets = await this.enqueueDeviceOperation(device.id, async () =>
-                readCompleteSchedulePackets(parameters =>
-                    this.enqueueNetworkOperation(signal =>
-                        readDevicePacket({
-                            host: device.host,
-                            deviceId: device.id,
-                            password: device.password,
-                            parameters,
-                            signal,
-                        }),
-                    ),
-                ),
-            );
+            const packets = await this.enqueueDeviceOperation(device.id, () => this.readSchedulePackets(device));
             for (const packet of packets) {
                 await this.applyMappedStateUpdates(device, decodeScheduleUpdates(packet));
             }
