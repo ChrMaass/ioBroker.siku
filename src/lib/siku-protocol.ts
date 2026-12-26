@@ -9,6 +9,8 @@ import {
     SikuFunction,
 } from './siku-constants';
 
+const MAX_PASSWORD_LENGTH = 8;
+
 export type SikuByteArray = Buffer | Uint8Array | number[];
 
 export interface SikuReadRequestEntry {
@@ -121,8 +123,8 @@ export function buildPacket(
     functionCode: SikuFunction,
     dataPayload: Buffer,
 ): Buffer {
-    if (password.length > 8) {
-        throw new Error('Password must be at most 8 characters long');
+    if (password.length > MAX_PASSWORD_LENGTH) {
+        throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters long`);
     }
 
     const deviceIdBuffer = normalizeAsciiField(deviceId, SIKU_DEVICE_ID_LENGTH, 'deviceId');
@@ -222,7 +224,7 @@ export function buildDiscoveryPacket(password = SIKU_DEFAULT_PASSWORD): Buffer {
     );
 }
 
-export function parsePacket(packet: Buffer): ParsedSikuPacket {
+export function parsePacket(packet: Buffer, { unicastResponse = false } = {}): ParsedSikuPacket {
     if (packet.length < 2 + 1 + 1 + SIKU_DEVICE_ID_LENGTH + 1 + 1 + 2) {
         throw new Error('Packet is too short to be valid');
     }
@@ -260,6 +262,9 @@ export function parsePacket(packet: Buffer): ParsedSikuPacket {
     }
 
     const passwordLength = packet[position++];
+    if (unicastResponse && passwordLength > MAX_PASSWORD_LENGTH) {
+        throw new Error(`Invalid password length in response: ${passwordLength}`);
+    }
     if (position + passwordLength > payloadEnd) {
         throw new Error('Packet is truncated inside the password field');
     }
@@ -270,7 +275,15 @@ export function parsePacket(packet: Buffer): ParsedSikuPacket {
         throw new Error('Packet is truncated before the function code');
     }
 
-    const baseFunctionCode = packet[position++];
+    // A function marker need not produce an entry: a second switch or the packet end can follow it.
+    const readFunctionCode = (offset: number): SikuFunction => {
+        const code = packet[offset];
+        if (unicastResponse && code !== SikuFunction.Response) {
+            throw new Error(`Unexpected function code 0x${code.toString(16).padStart(2, '0')} in response`);
+        }
+        return code;
+    };
+    const baseFunctionCode = readFunctionCode(position++);
     let currentFunctionCode = baseFunctionCode;
     let currentPage = 0;
     const entries: SikuPacketEntry[] = [];
@@ -286,7 +299,7 @@ export function parsePacket(packet: Buffer): ParsedSikuPacket {
 
         if (marker === SIKU_SPECIAL_COMMANDS.changeFunction) {
             ensureBytesAvailable(2, 'a function-change marker');
-            currentFunctionCode = packet[position + 1];
+            currentFunctionCode = readFunctionCode(position + 1);
             position += 2;
             continue;
         }

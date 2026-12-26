@@ -167,6 +167,7 @@ async function requestOnce(host, port, payload, timeoutMs, localPort, acceptResp
   return new Promise((resolve, reject) => {
     var _a;
     let finished = false;
+    const deadline = performance.now() + timeoutMs;
     const timeoutHandle = setTimeout(onTimeout, timeoutMs);
     (_a = timeoutHandle.unref) == null ? void 0 : _a.call(timeoutHandle);
     const cleanup = () => {
@@ -201,6 +202,10 @@ async function requestOnce(host, port, payload, timeoutMs, localPort, acceptResp
     signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
     socket.on("error", finish);
     socket.on("message", (message, remoteInfo) => {
+      if (performance.now() >= deadline) {
+        onTimeout();
+        return;
+      }
       const packet = acceptResponse(message, remoteInfo);
       if (packet) {
         finish(void 0, packet);
@@ -251,28 +256,19 @@ function getParameterCounts(parameters) {
   }
   return counts;
 }
-function validateResponseFunction(functionCode, host) {
-  if (functionCode !== import_siku_constants.SikuFunction.Response) {
-    throw new Error(
-      `Unexpected function code 0x${functionCode.toString(16).padStart(2, "0")} in response from ${host}`
-    );
-  }
-}
 function parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts) {
-  const packet = (0, import_siku_protocol.parsePacket)(message);
+  const packet = (0, import_siku_protocol.parsePacket)(message, { unicastResponse: true });
   if (!packet.checksumValid) {
     throw new Error(`Invalid checksum in response from ${host}`);
   }
-  validateResponseFunction(packet.functionCode, host);
   if (!(0, import_node_buffer.isAscii)(packet.deviceIdBytes)) {
     throw new Error(`Non-ASCII device ID in response from ${host}`);
   }
   if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
-    throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
+    throw new Error(`Device ID mismatch in response from ${host}`);
   }
   const remaining = new Map(expectedCounts);
-  for (const { parameter, functionCode, size, unsupported } of packet.entries) {
-    validateResponseFunction(functionCode, host);
+  for (const { parameter, size, unsupported } of packet.entries) {
     if (!unsupported && size === 0) {
       throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, "0")} from ${host}`);
     }

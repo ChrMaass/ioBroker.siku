@@ -3,7 +3,14 @@ import { EventEmitter } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { expect } from 'chai';
 import { useFakeTimers } from 'sinon';
-import { buildDiscoveryPacket, buildPacket, buildWritePayload, decodeUnsignedLE, parsePacket } from './siku-protocol';
+import {
+    buildDiscoveryPacket,
+    buildPacket,
+    buildWritePayload,
+    calculateChecksum,
+    decodeUnsignedLE,
+    parsePacket,
+} from './siku-protocol';
 import { SikuFunction } from './siku-constants';
 import { buildScheduleReadRequestChunks } from './siku-schedule';
 import {
@@ -56,6 +63,20 @@ describe('SIKU unicast receive window', () => {
     const response = (bytes: number[] | Buffer, id: string | Buffer = target.deviceId): Buffer =>
         buildPacket(id, '', SikuFunction.Response, Buffer.from(bytes));
 
+    async function readPowerValue(...datagrams: Buffer[]): Promise<Buffer> {
+        const socket = new FakeUdpSocket(4000, socket => {
+            for (const datagram of datagrams) {
+                socket.emit('message', datagram, remote);
+            }
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+        expect(socket.sentPackets).to.have.lengthOf(1);
+        return packet.entries[0].value;
+    }
+
     it('keeps listening after unrelated or malformed datagrams without resending the request', async () => {
         const socket = new FakeUdpSocket(4000, (socket, request) => {
             const stale = response([1, 0]);
@@ -103,31 +124,46 @@ describe('SIKU unicast receive window', () => {
     it('does not match non-ASCII device IDs that decode to the expected text', async () => {
         const invalidId = Buffer.from(target.deviceId, 'ascii');
         invalidId[0] |= 0x80;
-        const socket = new FakeUdpSocket(4000, socket => {
-            socket.emit('message', response([1, 0], invalidId), remote);
-            socket.emit('message', response([1, 1], target.deviceId.toLowerCase()), remote);
-        });
-        const packet = await readDevicePacket(
-            { ...target, parameters: [{ parameter: 1 }] },
-            { bindRequestSocket: () => Promise.resolve(socket) },
+        const value = await readPowerValue(
+            response([1, 0], invalidId),
+            response([1, 1], target.deviceId.toLowerCase()),
         );
+        expect(value[0]).to.equal(1);
+    });
 
-        expect(packet.entries[0].value[0]).to.equal(1);
-        expect(socket.sentPackets).to.have.lengthOf(1);
+    it('does not copy control characters from the device ID into diagnostics', async () => {
+        const foreign = response([1, 0], `\r\n${target.deviceId.slice(2)}`);
+        await rejects(
+            readDevicePacket(
+                { ...target, parameters: [{ parameter: 1 }] },
+                { requestOnce: () => Promise.resolve(foreign) },
+            ),
+            { message: `Device ID mismatch in response from ${target.host}` },
+        );
     });
 
     it('skips an empty value but still accepts a zero byte as a valid response', async () => {
-        const socket = new FakeUdpSocket(4000, socket => {
-            socket.emit('message', response([0xfe, 0, 1]), remote);
-            socket.emit('message', response([1, 0]), remote);
-        });
-        const packet = await readDevicePacket(
-            { ...target, parameters: [{ parameter: 1 }] },
-            { bindRequestSocket: () => Promise.resolve(socket) },
-        );
+        const value = await readPowerValue(response([0xfe, 0, 1]), response([1, 0]));
+        expect(value).to.deep.equal(Buffer.from([0]));
+    });
 
-        expect(packet.entries[0].value).to.deep.equal(Buffer.from([0]));
-        expect(socket.sentPackets).to.have.lengthOf(1);
+    it('rejects an oversized password field even when the checksum and payload match', async () => {
+        const valid = buildPacket(target.deviceId, '12345678', SikuFunction.Response, Buffer.from([1, 1]));
+        const offset = 4 + target.deviceId.length;
+        const invalid = Buffer.concat([valid.subarray(0, offset), Buffer.from([9, 0x39]), valid.subarray(offset + 1)]);
+        invalid[invalid.length - 3] = 0;
+        invalid.writeUInt16LE(calculateChecksum(invalid.subarray(0, -2)), invalid.length - 2);
+
+        expect((await readPowerValue(invalid, valid))[0]).to.equal(1);
+    });
+
+    it('rejects non-response function changes even without an intervening parameter', async () => {
+        const value = await readPowerValue(
+            response([1, 0, 0xfc, SikuFunction.Read]),
+            response([0xfc, SikuFunction.Read, 0xfc, SikuFunction.Response, 1, 0]),
+            response([0xfc, SikuFunction.Response, 1, 1]),
+        );
+        expect(value[0]).to.equal(1);
     });
 
     it('skips a repeated 16-entry schedule reply while waiting for the 12-entry chunk', async () => {
@@ -191,7 +227,7 @@ describe('SIKU unicast receive window', () => {
     });
 
     it('keeps the original deadline and the rejection reason even when the next attempt is silent', async () => {
-        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
         try {
             const first = new FakeUdpSocket(4000);
             const second = new FakeUdpSocket(4000);
@@ -220,8 +256,30 @@ describe('SIKU unicast receive window', () => {
         }
     });
 
+    it('rejects a datagram at the deadline even if the timeout callback has not run yet', async () => {
+        // Advance only the monotonic clock, as if the event loop were busy.
+        const clock = useFakeTimers({ toFake: ['performance'] });
+        try {
+            const socket = new FakeUdpSocket(4000, socket => {
+                clock.tick(100);
+                socket.emit('message', response([1, 1]), remote);
+            });
+            await rejects(
+                readDevicePacket(
+                    { ...target, timeoutMs: 100, parameters: [{ parameter: 1 }] },
+                    { bindRequestSocket: () => Promise.resolve(socket) },
+                ),
+                /timed out after 100 ms/,
+            );
+            expect(socket.closed).to.equal(true);
+            expect(socket.listenerCount('message')).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
     it('reports foreign UDP endpoints without parsing their payloads or extending the deadline', async () => {
-        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
         try {
             const socket = new FakeUdpSocket(4000);
             const result = rejects(

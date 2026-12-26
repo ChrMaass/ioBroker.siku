@@ -266,6 +266,7 @@ async function requestOnce(
     return new Promise<ParsedSikuPacket>((resolve, reject) => {
         let finished = false;
         // One deadline per send, never extended by unrelated or malformed datagrams.
+        const deadline = performance.now() + timeoutMs;
         const timeoutHandle = setTimeout(onTimeout, timeoutMs);
         timeoutHandle.unref?.();
 
@@ -305,6 +306,11 @@ async function requestOnce(
         signal?.addEventListener('abort', onAbort, { once: true });
         socket.on('error', finish);
         socket.on('message', (message, remoteInfo) => {
+            // A busy event loop can dispatch this message before an overdue timer.
+            if (performance.now() >= deadline) {
+                onTimeout();
+                return;
+            }
             const packet = acceptResponse(message, remoteInfo);
             if (packet) {
                 finish(undefined, packet);
@@ -367,38 +373,28 @@ function getParameterCounts(parameters: readonly number[]): Map<number, number> 
     return counts;
 }
 
-function validateResponseFunction(functionCode: SikuFunction, host: string): void {
-    if (functionCode !== SikuFunction.Response) {
-        throw new Error(
-            `Unexpected function code 0x${functionCode.toString(16).padStart(2, '0')} in response from ${host}`,
-        );
-    }
-}
-
 function parseCorrelatedResponse(
     message: Buffer,
     host: string,
     expectedDeviceId: string,
     expectedCounts: ReadonlyMap<number, number>,
 ): ParsedSikuPacket {
-    const packet = parsePacket(message);
+    const packet = parsePacket(message, { unicastResponse: true });
     if (!packet.checksumValid) {
         throw new Error(`Invalid checksum in response from ${host}`);
     }
-    validateResponseFunction(packet.functionCode, host);
     // Node's ASCII decoder drops the high bit, so check the original bytes first.
     if (!isAscii(packet.deviceIdBytes)) {
         throw new Error(`Non-ASCII device ID in response from ${host}`);
     }
     if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
-        throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
+        throw new Error(`Device ID mismatch in response from ${host}`);
     }
 
     // The shared port can receive delayed polls. Match the exact multiset, including
     // unsupported markers, without relying on the order in which the device replies.
     const remaining = new Map(expectedCounts);
-    for (const { parameter, functionCode, size, unsupported } of packet.entries) {
-        validateResponseFunction(functionCode, host);
+    for (const { parameter, size, unsupported } of packet.entries) {
         if (!unsupported && size === 0) {
             throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, '0')} from ${host}`);
         }
