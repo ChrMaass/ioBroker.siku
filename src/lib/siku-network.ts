@@ -1,3 +1,4 @@
+import { isAscii } from 'node:buffer';
 import dgram from 'node:dgram';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -255,7 +256,7 @@ async function requestOnce(
     payload: Buffer,
     timeoutMs: number,
     localPort: number,
-    acceptResponse: (message: Buffer) => ParsedSikuPacket | undefined,
+    acceptResponse: (message: Buffer, remoteInfo: dgram.RemoteInfo) => ParsedSikuPacket | undefined,
     bindRequest: (localPort: number) => Promise<SikuRequestSocket> = bindRequestSocket,
     signal?: AbortSignal,
 ): Promise<ParsedSikuPacket> {
@@ -304,10 +305,7 @@ async function requestOnce(
         signal?.addEventListener('abort', onAbort, { once: true });
         socket.on('error', finish);
         socket.on('message', (message, remoteInfo) => {
-            if (remoteInfo.address !== host || remoteInfo.port !== port) {
-                return;
-            }
-            const packet = acceptResponse(message);
+            const packet = acceptResponse(message, remoteInfo);
             if (packet) {
                 finish(undefined, packet);
             }
@@ -388,6 +386,10 @@ function parseCorrelatedResponse(
         throw new Error(`Invalid checksum in response from ${host}`);
     }
     validateResponseFunction(packet.functionCode, host);
+    // Node's ASCII decoder drops the high bit, so check the original bytes first.
+    if (!isAscii(packet.deviceIdBytes)) {
+        throw new Error(`Non-ASCII device ID in response from ${host}`);
+    }
     if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
         throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
     }
@@ -395,8 +397,11 @@ function parseCorrelatedResponse(
     // The shared port can receive delayed polls. Match the exact multiset, including
     // unsupported markers, without relying on the order in which the device replies.
     const remaining = new Map(expectedCounts);
-    for (const { parameter, functionCode } of packet.entries) {
+    for (const { parameter, functionCode, size, unsupported } of packet.entries) {
         validateResponseFunction(functionCode, host);
+        if (!unsupported && size === 0) {
+            throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, '0')} from ${host}`);
+        }
         const count = remaining.get(parameter);
         if (count === undefined) {
             throw new Error(
@@ -431,16 +436,22 @@ async function executeRequestWithRetries(
     const expectedCounts = getParameterCounts(expectedParameters);
     const parseResponse = (message: Buffer): ParsedSikuPacket =>
         parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
+    // Keep bounded diagnostics across attempts, even if a later attempt is silent.
     let discarded = 0;
     let lastRejection: string | undefined;
-    const acceptResponse = (message: Buffer): ParsedSikuPacket | undefined => {
+    const discard = (reason: string): undefined => {
+        discarded++;
+        lastRejection = reason;
+        return undefined;
+    };
+    const acceptResponse = (message: Buffer, remoteInfo: dgram.RemoteInfo): ParsedSikuPacket | undefined => {
+        if (remoteInfo.address !== host || remoteInfo.port !== port) {
+            return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
+        }
         try {
             return parseResponse(message);
         } catch (error) {
-            // Keep bounded diagnostics across attempts, even if a later attempt is silent.
-            discarded++;
-            lastRejection = (error as Error).message;
-            return undefined;
+            return discard(error instanceof Error ? error.message : String(error));
         }
     };
     let lastError: Error | undefined;

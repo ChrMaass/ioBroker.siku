@@ -53,7 +53,7 @@ class FakeUdpSocket extends EventEmitter {
 describe('SIKU unicast receive window', () => {
     const target = { host: '192.0.2.1', deviceId: '0123456789ABCDEF', password: '1111', retryDelaysMs: [0] };
     const remote = { address: target.host, port: 4000 };
-    const response = (bytes: number[] | Buffer, id = target.deviceId): Buffer =>
+    const response = (bytes: number[] | Buffer, id: string | Buffer = target.deviceId): Buffer =>
         buildPacket(id, '', SikuFunction.Response, Buffer.from(bytes));
 
     it('keeps listening after unrelated or malformed datagrams without resending the request', async () => {
@@ -97,6 +97,36 @@ describe('SIKU unicast receive window', () => {
 
         expect(packet.entries.map(entry => entry.parameter)).to.deep.equal([2, 2, 1]);
         expect(packet.entries[1].unsupported).to.equal(true);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('does not match non-ASCII device IDs that decode to the expected text', async () => {
+        const invalidId = Buffer.from(target.deviceId, 'ascii');
+        invalidId[0] |= 0x80;
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([1, 0], invalidId), remote);
+            socket.emit('message', response([1, 1], target.deviceId.toLowerCase()), remote);
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries[0].value[0]).to.equal(1);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('skips an empty value but still accepts a zero byte as a valid response', async () => {
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([0xfe, 0, 1]), remote);
+            socket.emit('message', response([1, 0]), remote);
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries[0].value).to.deep.equal(Buffer.from([0]));
         expect(socket.sentPackets).to.have.lengthOf(1);
     });
 
@@ -180,10 +210,34 @@ describe('SIKU unicast receive window', () => {
             await clock.tickAsync(1);
             expect(first.closed).to.equal(true);
             expect(second.sentPackets).to.have.lengthOf(1);
-            await clock.tickAsync(100);
-            expect(second.closed).to.equal(true);
+            clock.tick(100);
             await result;
+            expect(second.closed).to.equal(true);
             expect(attempts).to.equal(2);
+            expect(clock.countTimers()).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it('reports foreign UDP endpoints without parsing their payloads or extending the deadline', async () => {
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            const socket = new FakeUdpSocket(4000);
+            const result = rejects(
+                readDevicePacket(
+                    { ...target, timeoutMs: 100, parameters: [{ parameter: 1 }] },
+                    { bindRequestSocket: () => Promise.resolve(socket) },
+                ),
+                /timed out after 100 ms.*discarded 2 .*192\.0\.2\.1:4001/,
+            );
+            await clock.tickAsync(99);
+            socket.emit('message', Buffer.alloc(0), { ...remote, address: '192.0.2.2' });
+            socket.emit('message', Buffer.alloc(0), { ...remote, port: 4001 });
+            expect(socket.closed).to.equal(false);
+            clock.tick(1);
+            await result;
+            expect(socket.closed).to.equal(true);
             expect(clock.countTimers()).to.equal(0);
         } finally {
             clock.restore();

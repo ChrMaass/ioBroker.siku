@@ -36,6 +36,7 @@ __export(siku_network_exports, {
   writeDevicePacket: () => writeDevicePacket
 });
 module.exports = __toCommonJS(siku_network_exports);
+var import_node_buffer = require("node:buffer");
 var import_node_dgram = __toESM(require("node:dgram"));
 var import_node_os = require("node:os");
 var import_promises = require("node:timers/promises");
@@ -200,10 +201,7 @@ async function requestOnce(host, port, payload, timeoutMs, localPort, acceptResp
     signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
     socket.on("error", finish);
     socket.on("message", (message, remoteInfo) => {
-      if (remoteInfo.address !== host || remoteInfo.port !== port) {
-        return;
-      }
-      const packet = acceptResponse(message);
+      const packet = acceptResponse(message, remoteInfo);
       if (packet) {
         finish(void 0, packet);
       }
@@ -266,12 +264,18 @@ function parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts
     throw new Error(`Invalid checksum in response from ${host}`);
   }
   validateResponseFunction(packet.functionCode, host);
+  if (!(0, import_node_buffer.isAscii)(packet.deviceIdBytes)) {
+    throw new Error(`Non-ASCII device ID in response from ${host}`);
+  }
   if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
     throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
   }
   const remaining = new Map(expectedCounts);
-  for (const { parameter, functionCode } of packet.entries) {
+  for (const { parameter, functionCode, size, unsupported } of packet.entries) {
     validateResponseFunction(functionCode, host);
+    if (!unsupported && size === 0) {
+      throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, "0")} from ${host}`);
+    }
     const count = remaining.get(parameter);
     if (count === void 0) {
       throw new Error(
@@ -295,13 +299,19 @@ async function executeRequestWithRetries(host, port, payload, timeoutMs, localPo
   const parseResponse = (message) => parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
   let discarded = 0;
   let lastRejection;
-  const acceptResponse = (message) => {
+  const discard = (reason) => {
+    discarded++;
+    lastRejection = reason;
+    return void 0;
+  };
+  const acceptResponse = (message, remoteInfo) => {
+    if (remoteInfo.address !== host || remoteInfo.port !== port) {
+      return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
+    }
     try {
       return parseResponse(message);
     } catch (error) {
-      discarded++;
-      lastRejection = error.message;
-      return void 0;
+      return discard(error instanceof Error ? error.message : String(error));
     }
   };
   let lastError;
