@@ -558,8 +558,12 @@ function normalizeWriteValue(value: SikuWriteRequestEntry['value']): Buffer {
 }
 
 function validateWriteEcho(packet: ParsedSikuPacket, parameters: readonly SikuWriteRequestEntry[], host: string): void {
+    // Every occurrence needs its own echo, even when values repeat or arrive out of order.
+    const remaining = new Set(packet.entries);
     for (const parameter of parameters) {
-        const entry = packet.entries.find(responseEntry => responseEntry.parameter === parameter.parameter);
+        const expectedValue = normalizeWriteValue(parameter.value);
+        const candidates = [...remaining].filter(entry => entry.parameter === parameter.parameter);
+        const entry = candidates.find(candidate => candidate.value.equals(expectedValue)) ?? candidates[0];
         if (!entry) {
             throw new Error(
                 `Write response from ${host} does not contain parameter 0x${parameter.parameter.toString(16).padStart(4, '0')}`,
@@ -571,7 +575,7 @@ function validateWriteEcho(packet: ParsedSikuPacket, parameters: readonly SikuWr
             );
         }
 
-        const expectedValue = normalizeWriteValue(parameter.value);
+        remaining.delete(entry);
         if (!entry.value.equals(expectedValue)) {
             throw new Error(
                 `Write response mismatch for parameter 0x${parameter.parameter.toString(16).padStart(4, '0')} from ${host}`,

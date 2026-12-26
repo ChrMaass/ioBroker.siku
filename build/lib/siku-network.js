@@ -401,8 +401,12 @@ function normalizeWriteValue(value) {
   return Buffer.from(value);
 }
 function validateWriteEcho(packet, parameters, host) {
+  var _a;
+  const remaining = new Set(packet.entries);
   for (const parameter of parameters) {
-    const entry = packet.entries.find((responseEntry) => responseEntry.parameter === parameter.parameter);
+    const expectedValue = normalizeWriteValue(parameter.value);
+    const candidates = [...remaining].filter((entry2) => entry2.parameter === parameter.parameter);
+    const entry = (_a = candidates.find((candidate) => candidate.value.equals(expectedValue))) != null ? _a : candidates[0];
     if (!entry) {
       throw new Error(
         `Write response from ${host} does not contain parameter 0x${parameter.parameter.toString(16).padStart(4, "0")}`
@@ -413,7 +417,7 @@ function validateWriteEcho(packet, parameters, host) {
         `Write response from ${host} marked parameter 0x${parameter.parameter.toString(16).padStart(4, "0")} as unsupported`
       );
     }
-    const expectedValue = normalizeWriteValue(parameter.value);
+    remaining.delete(entry);
     if (!entry.value.equals(expectedValue)) {
       throw new Error(
         `Write response mismatch for parameter 0x${parameter.parameter.toString(16).padStart(4, "0")} from ${host}`
