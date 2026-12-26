@@ -254,15 +254,17 @@ async function requestOnce(
     port: number,
     payload: Buffer,
     timeoutMs: number,
-    localPort: number = port,
+    localPort: number,
+    acceptResponse: (message: Buffer) => ParsedSikuPacket | undefined,
     bindRequest: (localPort: number) => Promise<SikuRequestSocket> = bindRequestSocket,
     signal?: AbortSignal,
-): Promise<Buffer> {
+): Promise<ParsedSikuPacket> {
     throwIfAborted(signal);
     const socket = await bindRequest(localPort);
 
-    return new Promise<Buffer>((resolve, reject) => {
+    return new Promise<ParsedSikuPacket>((resolve, reject) => {
         let finished = false;
+        // One deadline per send, never extended by unrelated or malformed datagrams.
         const timeoutHandle = setTimeout(onTimeout, timeoutMs);
         timeoutHandle.unref?.();
 
@@ -272,7 +274,7 @@ async function requestOnce(
             closeSocketSafely(socket);
         };
 
-        const finish = (error?: Error, response?: Buffer): void => {
+        const finish = (error?: Error, response?: ParsedSikuPacket): void => {
             if (finished) {
                 return;
             }
@@ -302,15 +304,23 @@ async function requestOnce(
         signal?.addEventListener('abort', onAbort, { once: true });
         socket.on('error', finish);
         socket.on('message', (message, remoteInfo) => {
-            if (remoteInfo.address === host && remoteInfo.port === port) {
-                finish(undefined, message);
+            if (remoteInfo.address !== host || remoteInfo.port !== port) {
+                return;
+            }
+            const packet = acceptResponse(message);
+            if (packet) {
+                finish(undefined, packet);
             }
         });
-        socket.send(payload, port, host, error => {
-            if (error) {
-                finish(error);
-            }
-        });
+        try {
+            socket.send(payload, port, host, error => {
+                if (error) {
+                    finish(error);
+                }
+            });
+        } catch (error) {
+            finish(error as Error);
+        }
     });
 }
 
@@ -359,23 +369,51 @@ function getParameterCounts(parameters: readonly number[]): Map<number, number> 
     return counts;
 }
 
-function validateResponseCorrelation(
-    packet: ParsedSikuPacket,
+function validateResponseFunction(functionCode: SikuFunction, host: string): void {
+    if (functionCode !== SikuFunction.Response) {
+        throw new Error(
+            `Unexpected function code 0x${functionCode.toString(16).padStart(2, '0')} in response from ${host}`,
+        );
+    }
+}
+
+function parseCorrelatedResponse(
+    message: Buffer,
     host: string,
     expectedDeviceId: string,
-    expectedParameters: readonly number[],
-): void {
+    expectedCounts: ReadonlyMap<number, number>,
+): ParsedSikuPacket {
+    const packet = parsePacket(message);
+    if (!packet.checksumValid) {
+        throw new Error(`Invalid checksum in response from ${host}`);
+    }
+    validateResponseFunction(packet.functionCode, host);
     if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
         throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
     }
 
-    const expectedCounts = getParameterCounts(expectedParameters);
-    const actualCounts = getParameterCounts(packet.entries.map(entry => entry.parameter));
-    for (const [parameter, expectedCount] of expectedCounts) {
-        if ((actualCounts.get(parameter) ?? 0) < expectedCount) {
-            throw new Error(`Response from ${host} is missing parameter 0x${parameter.toString(16).padStart(4, '0')}`);
+    // The shared port can receive delayed polls. Match the exact multiset, including
+    // unsupported markers, without relying on the order in which the device replies.
+    const remaining = new Map(expectedCounts);
+    for (const { parameter, functionCode } of packet.entries) {
+        validateResponseFunction(functionCode, host);
+        const count = remaining.get(parameter);
+        if (count === undefined) {
+            throw new Error(
+                `Response from ${host} contains unexpected parameter 0x${parameter.toString(16).padStart(4, '0')}`,
+            );
+        }
+        if (count === 1) {
+            remaining.delete(parameter);
+        } else {
+            remaining.set(parameter, count - 1);
         }
     }
+    const [missing] = remaining.keys();
+    if (missing !== undefined) {
+        throw new Error(`Response from ${host} is missing parameter 0x${missing.toString(16).padStart(4, '0')}`);
+    }
+    return packet;
 }
 
 async function executeRequestWithRetries(
@@ -390,18 +428,21 @@ async function executeRequestWithRetries(
     signal: AbortSignal | undefined,
     dependencies: SikuNetworkDependencies,
 ): Promise<ParsedSikuPacket> {
-    const request =
-        dependencies.requestOnce ??
-        ((targetHost, targetPort, requestPayload, requestTimeoutMs, requestLocalPort, requestSignal) =>
-            requestOnce(
-                targetHost,
-                targetPort,
-                requestPayload,
-                requestTimeoutMs,
-                requestLocalPort,
-                dependencies.bindRequestSocket,
-                requestSignal,
-            ));
+    const expectedCounts = getParameterCounts(expectedParameters);
+    const parseResponse = (message: Buffer): ParsedSikuPacket =>
+        parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
+    let discarded = 0;
+    let lastRejection: string | undefined;
+    const acceptResponse = (message: Buffer): ParsedSikuPacket | undefined => {
+        try {
+            return parseResponse(message);
+        } catch (error) {
+            // Keep bounded diagnostics across attempts, even if a later attempt is silent.
+            discarded++;
+            lastRejection = (error as Error).message;
+            return undefined;
+        }
+    };
     let lastError: Error | undefined;
 
     for (const retryDelay of retryDelaysMs) {
@@ -411,27 +452,32 @@ async function executeRequestWithRetries(
                 await waitForDelay(retryDelay, dependencies.timer, signal);
             }
 
-            const response = await request(host, port, payload, timeoutMs, localPort, signal);
-            const parsed = parsePacket(response);
-            if (!parsed.checksumValid) {
-                throw new Error(`Invalid checksum in response from ${host}`);
+            if (dependencies.requestOnce) {
+                // A single-response transport has no open socket to continue listening on.
+                return parseResponse(await dependencies.requestOnce(host, port, payload, timeoutMs, localPort, signal));
             }
-            if (parsed.functionCode !== SikuFunction.Response) {
-                throw new Error(
-                    `Unexpected function code 0x${parsed.functionCode.toString(16).padStart(2, '0')} in response from ${host}`,
-                );
-            }
-            validateResponseCorrelation(parsed, host, expectedDeviceId, expectedParameters);
-
-            return parsed;
+            return await requestOnce(
+                host,
+                port,
+                payload,
+                timeoutMs,
+                localPort,
+                acceptResponse,
+                dependencies.bindRequestSocket,
+                signal,
+            );
         } catch (error) {
             if (isAbortError(error)) {
                 throw error;
             }
-            lastError = error as Error;
+            lastError = error instanceof Error ? error : new Error(String(error));
         }
     }
 
+    if (lastError && lastRejection) {
+        // Callers may distinguish transport failures by their original error class or code.
+        lastError.message += `; discarded ${discarded} response(s), last: ${lastRejection}`;
+    }
     throw lastError ?? new Error(`Unable to communicate with ${host}`);
 }
 

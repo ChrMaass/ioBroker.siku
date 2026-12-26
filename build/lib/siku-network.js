@@ -160,7 +160,7 @@ async function bindRequestSocket(localPort) {
   });
   return socket;
 }
-async function requestOnce(host, port, payload, timeoutMs, localPort = port, bindRequest = bindRequestSocket, signal) {
+async function requestOnce(host, port, payload, timeoutMs, localPort, acceptResponse, bindRequest = bindRequestSocket, signal) {
   throwIfAborted(signal);
   const socket = await bindRequest(localPort);
   return new Promise((resolve, reject) => {
@@ -200,15 +200,23 @@ async function requestOnce(host, port, payload, timeoutMs, localPort = port, bin
     signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
     socket.on("error", finish);
     socket.on("message", (message, remoteInfo) => {
-      if (remoteInfo.address === host && remoteInfo.port === port) {
-        finish(void 0, message);
+      if (remoteInfo.address !== host || remoteInfo.port !== port) {
+        return;
+      }
+      const packet = acceptResponse(message);
+      if (packet) {
+        finish(void 0, packet);
       }
     });
-    socket.send(payload, port, host, (error) => {
-      if (error) {
-        finish(error);
-      }
-    });
+    try {
+      socket.send(payload, port, host, (error) => {
+        if (error) {
+          finish(error);
+        }
+      });
+    } catch (error) {
+      finish(error);
+    }
   });
 }
 async function sendOnce(host, port, payload, localPort = port, bindRequest = bindRequestSocket, signal) {
@@ -245,30 +253,57 @@ function getParameterCounts(parameters) {
   }
   return counts;
 }
-function validateResponseCorrelation(packet, host, expectedDeviceId, expectedParameters) {
-  var _a;
+function validateResponseFunction(functionCode, host) {
+  if (functionCode !== import_siku_constants.SikuFunction.Response) {
+    throw new Error(
+      `Unexpected function code 0x${functionCode.toString(16).padStart(2, "0")} in response from ${host}`
+    );
+  }
+}
+function parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts) {
+  const packet = (0, import_siku_protocol.parsePacket)(message);
+  if (!packet.checksumValid) {
+    throw new Error(`Invalid checksum in response from ${host}`);
+  }
+  validateResponseFunction(packet.functionCode, host);
   if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
     throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
   }
-  const expectedCounts = getParameterCounts(expectedParameters);
-  const actualCounts = getParameterCounts(packet.entries.map((entry) => entry.parameter));
-  for (const [parameter, expectedCount] of expectedCounts) {
-    if (((_a = actualCounts.get(parameter)) != null ? _a : 0) < expectedCount) {
-      throw new Error(`Response from ${host} is missing parameter 0x${parameter.toString(16).padStart(4, "0")}`);
+  const remaining = new Map(expectedCounts);
+  for (const { parameter, functionCode } of packet.entries) {
+    validateResponseFunction(functionCode, host);
+    const count = remaining.get(parameter);
+    if (count === void 0) {
+      throw new Error(
+        `Response from ${host} contains unexpected parameter 0x${parameter.toString(16).padStart(4, "0")}`
+      );
+    }
+    if (count === 1) {
+      remaining.delete(parameter);
+    } else {
+      remaining.set(parameter, count - 1);
     }
   }
+  const [missing] = remaining.keys();
+  if (missing !== void 0) {
+    throw new Error(`Response from ${host} is missing parameter 0x${missing.toString(16).padStart(4, "0")}`);
+  }
+  return packet;
 }
 async function executeRequestWithRetries(host, port, payload, timeoutMs, localPort, retryDelaysMs, expectedDeviceId, expectedParameters, signal, dependencies) {
-  var _a;
-  const request = (_a = dependencies.requestOnce) != null ? _a : ((targetHost, targetPort, requestPayload, requestTimeoutMs, requestLocalPort, requestSignal) => requestOnce(
-    targetHost,
-    targetPort,
-    requestPayload,
-    requestTimeoutMs,
-    requestLocalPort,
-    dependencies.bindRequestSocket,
-    requestSignal
-  ));
+  const expectedCounts = getParameterCounts(expectedParameters);
+  const parseResponse = (message) => parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts);
+  let discarded = 0;
+  let lastRejection;
+  const acceptResponse = (message) => {
+    try {
+      return parseResponse(message);
+    } catch (error) {
+      discarded++;
+      lastRejection = error.message;
+      return void 0;
+    }
+  };
   let lastError;
   for (const retryDelay of retryDelaysMs) {
     try {
@@ -276,24 +311,28 @@ async function executeRequestWithRetries(host, port, payload, timeoutMs, localPo
       if (retryDelay > 0) {
         await waitForDelay(retryDelay, dependencies.timer, signal);
       }
-      const response = await request(host, port, payload, timeoutMs, localPort, signal);
-      const parsed = (0, import_siku_protocol.parsePacket)(response);
-      if (!parsed.checksumValid) {
-        throw new Error(`Invalid checksum in response from ${host}`);
+      if (dependencies.requestOnce) {
+        return parseResponse(await dependencies.requestOnce(host, port, payload, timeoutMs, localPort, signal));
       }
-      if (parsed.functionCode !== import_siku_constants.SikuFunction.Response) {
-        throw new Error(
-          `Unexpected function code 0x${parsed.functionCode.toString(16).padStart(2, "0")} in response from ${host}`
-        );
-      }
-      validateResponseCorrelation(parsed, host, expectedDeviceId, expectedParameters);
-      return parsed;
+      return await requestOnce(
+        host,
+        port,
+        payload,
+        timeoutMs,
+        localPort,
+        acceptResponse,
+        dependencies.bindRequestSocket,
+        signal
+      );
     } catch (error) {
       if (isAbortError(error)) {
         throw error;
       }
-      lastError = error;
+      lastError = error instanceof Error ? error : new Error(String(error));
     }
+  }
+  if (lastError && lastRejection) {
+    lastError.message += `; discarded ${discarded} response(s), last: ${lastRejection}`;
   }
   throw lastError != null ? lastError : new Error(`Unable to communicate with ${host}`);
 }
