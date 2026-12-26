@@ -822,20 +822,10 @@ class Siku extends utils.Adapter {
           syncedAt: null
         };
       }
-      const syncDate = /* @__PURE__ */ new Date();
-      await this.enqueueDeviceOperation(
+      const syncDate = await this.enqueueDeviceOperation(
         device.id,
         async () => this.enqueueNetworkOperation(
-          (signal) => (0, import_siku_network.writeDevicePacket)({
-            host: device.host,
-            deviceId: device.id,
-            password: device.password,
-            parameters: [
-              { parameter: import_siku_constants.SIKU_PARAMETER_RTC_TIME, value: (0, import_siku_time.encodeRtcTime)(syncDate) },
-              { parameter: import_siku_constants.SIKU_PARAMETER_RTC_CALENDAR, value: (0, import_siku_time.encodeRtcCalendar)(syncDate) }
-            ],
-            signal
-          })
+          (signal) => (0, import_siku_network.synchronizeRtc)({ host: device.host, deviceId: device.id, password: device.password, signal })
         )
       );
       const syncedAtIso = syncDate.toISOString();

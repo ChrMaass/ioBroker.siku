@@ -8,6 +8,10 @@ import {
     SIKU_DISCOVERY_MAX_PASSWORDS,
     SIKU_DISCOVERY_TIMEOUT_MS,
     SIKU_PARAMETER_DEVICE_ID,
+    SIKU_PARAMETER_RTC_TIME,
+    SIKU_PARAMETER_RTC_CALENDAR,
+    SIKU_PARAMETER_POWER,
+    SIKU_TIME_CHECK_PARAMETERS,
     SIKU_PARAMETER_DEVICE_TYPE,
     SIKU_REQUEST_RETRY_DELAYS_MS,
     SIKU_REQUEST_TIMEOUT_MS,
@@ -22,6 +26,7 @@ import {
     parsePacket,
     toHex,
 } from './siku-protocol';
+import { clockDifferenceMs, decodeRtcSnapshot, encodeRtcCalendar, encodeRtcTime } from './siku-time';
 import type { ParsedSikuPacket, SikuReadRequestEntry, SikuWriteRequestEntry } from './siku-protocol';
 
 export interface SikuDiscoveredDevice {
@@ -288,7 +293,7 @@ async function requestOnce(
         };
 
         function onTimeout(): void {
-            finish(new Error(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
+            finish(new RequestTimeoutError(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
         }
 
         function onAbort(): void {
@@ -446,6 +451,10 @@ function normalizeWriteValue(value: SikuWriteRequestEntry['value']): Buffer {
     return Buffer.from(value);
 }
 
+export class RequestTimeoutError extends Error {}
+
+class RtcTimeEchoMismatch extends Error {}
+
 function validateWriteEcho(packet: ParsedSikuPacket, parameters: readonly SikuWriteRequestEntry[], host: string): void {
     for (const parameter of parameters) {
         const entry = packet.entries.find(responseEntry => responseEntry.parameter === parameter.parameter);
@@ -462,7 +471,8 @@ function validateWriteEcho(packet: ParsedSikuPacket, parameters: readonly SikuWr
 
         const expectedValue = normalizeWriteValue(parameter.value);
         if (!entry.value.equals(expectedValue)) {
-            throw new Error(
+            const EchoError = parameter.parameter === SIKU_PARAMETER_RTC_TIME ? RtcTimeEchoMismatch : Error;
+            throw new EchoError(
                 `Write response mismatch for parameter 0x${parameter.parameter.toString(16).padStart(4, '0')} from ${host}`,
             );
         }
@@ -587,6 +597,57 @@ export async function writeDevicePacket(
 
     validateWriteEcho(packet, options.parameters, options.host);
     return packet;
+}
+
+/**
+ * Set the clock inside the network queue. A ticking clock may echo a different second.
+ *
+ * @param options - Device and transport settings
+ * @param dependencies - Network dependencies for tests
+ * @param now - Local reference clock
+ */
+export async function synchronizeRtc(
+    options: Omit<SikuWriteDeviceOptions, 'parameters'>,
+    dependencies: SikuNetworkDependencies = {},
+    now: () => Date = () => new Date(),
+): Promise<Date> {
+    const target = now();
+    try {
+        await writeDevicePacket(
+            {
+                ...options,
+                // Never resend an aging clock value after a lost response.
+                retryDelaysMs: [0],
+                parameters: [
+                    { parameter: SIKU_PARAMETER_RTC_TIME, value: encodeRtcTime(target) },
+                    { parameter: SIKU_PARAMETER_RTC_CALENDAR, value: encodeRtcCalendar(target) },
+                ],
+            },
+            dependencies,
+        );
+    } catch (error) {
+        if (!(error instanceof RtcTimeEchoMismatch || error instanceof RequestTimeoutError)) {
+            throw error;
+        }
+        const packet = await readDevicePacket(
+            {
+                ...options,
+                retryDelaysMs: [0],
+                // An old RTC write echo cannot satisfy this extra read-only field.
+                parameters: [...SIKU_TIME_CHECK_PARAMETERS, SIKU_PARAMETER_POWER].map(parameter => ({ parameter })),
+            },
+            dependencies,
+        );
+        const snapshot = decodeRtcSnapshot(packet);
+        const reference = now();
+        if (
+            !snapshot.calendarValue.equals(encodeRtcCalendar(reference)) ||
+            Math.abs(clockDifferenceMs(snapshot.deviceDate, reference)) > 2000
+        ) {
+            throw error;
+        }
+    }
+    return target;
 }
 
 /**

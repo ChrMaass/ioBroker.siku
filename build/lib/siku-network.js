@@ -28,11 +28,13 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var siku_network_exports = {};
 __export(siku_network_exports, {
+  RequestTimeoutError: () => RequestTimeoutError,
   discoverDevices: () => discoverDevices,
   isDiscoverySelfEcho: () => isDiscoverySelfEcho,
   parseDiscoveryResponse: () => parseDiscoveryResponse,
   readDevicePacket: () => readDevicePacket,
   sendWriteOnlyDevicePacket: () => sendWriteOnlyDevicePacket,
+  synchronizeRtc: () => synchronizeRtc,
   writeDevicePacket: () => writeDevicePacket
 });
 module.exports = __toCommonJS(siku_network_exports);
@@ -41,6 +43,7 @@ var import_node_os = require("node:os");
 var import_promises = require("node:timers/promises");
 var import_siku_constants = require("./siku-constants");
 var import_siku_protocol = require("./siku-protocol");
+var import_siku_time = require("./siku-time");
 function closeSocketSafely(socket) {
   socket.removeAllListeners();
   socket.on("error", () => void 0);
@@ -188,7 +191,7 @@ async function requestOnce(host, port, payload, timeoutMs, localPort = port, bin
       }
     };
     function onTimeout() {
-      finish(new Error(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
+      finish(new RequestTimeoutError(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
     }
     function onAbort() {
       finish(createAbortError());
@@ -306,6 +309,10 @@ function normalizeWriteValue(value) {
   }
   return Buffer.from(value);
 }
+class RequestTimeoutError extends Error {
+}
+class RtcTimeEchoMismatch extends Error {
+}
 function validateWriteEcho(packet, parameters, host) {
   for (const parameter of parameters) {
     const entry = packet.entries.find((responseEntry) => responseEntry.parameter === parameter.parameter);
@@ -321,7 +328,8 @@ function validateWriteEcho(packet, parameters, host) {
     }
     const expectedValue = normalizeWriteValue(parameter.value);
     if (!entry.value.equals(expectedValue)) {
-      throw new Error(
+      const EchoError = parameter.parameter === import_siku_constants.SIKU_PARAMETER_RTC_TIME ? RtcTimeEchoMismatch : Error;
+      throw new EchoError(
         `Write response mismatch for parameter 0x${parameter.parameter.toString(16).padStart(4, "0")} from ${host}`
       );
     }
@@ -394,6 +402,42 @@ async function writeDevicePacket(options, dependencies = {}) {
   );
   validateWriteEcho(packet, options.parameters, options.host);
   return packet;
+}
+async function synchronizeRtc(options, dependencies = {}, now = () => /* @__PURE__ */ new Date()) {
+  const target = now();
+  try {
+    await writeDevicePacket(
+      {
+        ...options,
+        // Never resend an aging clock value after a lost response.
+        retryDelaysMs: [0],
+        parameters: [
+          { parameter: import_siku_constants.SIKU_PARAMETER_RTC_TIME, value: (0, import_siku_time.encodeRtcTime)(target) },
+          { parameter: import_siku_constants.SIKU_PARAMETER_RTC_CALENDAR, value: (0, import_siku_time.encodeRtcCalendar)(target) }
+        ]
+      },
+      dependencies
+    );
+  } catch (error) {
+    if (!(error instanceof RtcTimeEchoMismatch || error instanceof RequestTimeoutError)) {
+      throw error;
+    }
+    const packet = await readDevicePacket(
+      {
+        ...options,
+        retryDelaysMs: [0],
+        // An old RTC write echo cannot satisfy this extra read-only field.
+        parameters: [...import_siku_constants.SIKU_TIME_CHECK_PARAMETERS, import_siku_constants.SIKU_PARAMETER_POWER].map((parameter) => ({ parameter }))
+      },
+      dependencies
+    );
+    const snapshot = (0, import_siku_time.decodeRtcSnapshot)(packet);
+    const reference = now();
+    if (!snapshot.calendarValue.equals((0, import_siku_time.encodeRtcCalendar)(reference)) || Math.abs((0, import_siku_time.clockDifferenceMs)(snapshot.deviceDate, reference)) > 2e3) {
+      throw error;
+    }
+  }
+  return target;
 }
 async function sendWriteOnlyDevicePacket(options, dependencies = {}) {
   var _a, _b, _c;
@@ -468,11 +512,13 @@ async function discoverDevices(options, dependencies = {}) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  RequestTimeoutError,
   discoverDevices,
   isDiscoverySelfEcho,
   parseDiscoveryResponse,
   readDevicePacket,
   sendWriteOnlyDevicePacket,
+  synchronizeRtc,
   writeDevicePacket
 });
 //# sourceMappingURL=siku-network.js.map
