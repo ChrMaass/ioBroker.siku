@@ -38,6 +38,7 @@ __export(siku_network_exports, {
   writeDevicePacket: () => writeDevicePacket
 });
 module.exports = __toCommonJS(siku_network_exports);
+var import_node_buffer = require("node:buffer");
 var import_node_dgram = __toESM(require("node:dgram"));
 var import_node_os = require("node:os");
 var import_promises = require("node:timers/promises");
@@ -163,55 +164,74 @@ async function bindRequestSocket(localPort) {
   });
   return socket;
 }
-async function requestOnce(host, port, payload, timeoutMs, localPort = port, bindRequest = bindRequestSocket, signal) {
+async function requestOnce(host, port, payload, timeoutMs, localPort, responseWindow, bindRequest = bindRequestSocket, signal) {
   throwIfAborted(signal);
   const socket = await bindRequest(localPort);
   return new Promise((resolve, reject) => {
     var _a;
     let finished = false;
+    const deadline = performance.now() + timeoutMs;
     const timeoutHandle = setTimeout(onTimeout, timeoutMs);
     (_a = timeoutHandle.unref) == null ? void 0 : _a.call(timeoutHandle);
     const cleanup = () => {
+      if (finished) {
+        return false;
+      }
+      finished = true;
       clearTimeout(timeoutHandle);
       signal == null ? void 0 : signal.removeEventListener("abort", onAbort);
       closeSocketSafely(socket);
+      return true;
     };
-    const finish = (error, response) => {
-      if (finished) {
+    const fail = (error) => {
+      if (cleanup()) {
+        reject(error);
+      }
+    };
+    const finish = (result) => {
+      if (!cleanup()) {
         return;
       }
-      finished = true;
-      cleanup();
-      if (error) {
-        reject(error);
-      } else if (response) {
-        resolve(response);
+      if (!(result instanceof Error)) {
+        resolve(result);
+      } else if (responseWindow.incompleteEcho) {
+        resolve(responseWindow.incompleteEcho);
       } else {
-        reject(new Error("No response received"));
+        result.message += responseWindow.discardSummary;
+        reject(result);
       }
     };
     function onTimeout() {
       finish(new RequestTimeoutError(`UDP request to ${host}:${port} timed out after ${timeoutMs} ms`));
     }
     function onAbort() {
-      finish(createAbortError());
+      fail(createAbortError());
     }
     if (signal == null ? void 0 : signal.aborted) {
       onAbort();
       return;
     }
     signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
-    socket.on("error", finish);
+    socket.on("error", fail);
     socket.on("message", (message, remoteInfo) => {
-      if (remoteInfo.address === host && remoteInfo.port === port) {
-        finish(void 0, message);
+      if (performance.now() >= deadline) {
+        onTimeout();
+        return;
+      }
+      const packet = responseWindow.accept(message, remoteInfo);
+      if (packet) {
+        finish(packet);
       }
     });
-    socket.send(payload, port, host, (error) => {
-      if (error) {
-        finish(error);
-      }
-    });
+    try {
+      socket.send(payload, port, host, (error) => {
+        if (error) {
+          fail(error);
+        }
+      });
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
 async function sendOnce(host, port, payload, localPort = port, bindRequest = bindRequestSocket, signal) {
@@ -248,30 +268,102 @@ function getParameterCounts(parameters) {
   }
   return counts;
 }
-function validateResponseCorrelation(packet, host, expectedDeviceId, expectedParameters) {
-  var _a;
-  if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
-    throw new Error(`Response from ${host} belongs to device ${packet.deviceIdText}, expected ${expectedDeviceId}`);
-  }
-  const expectedCounts = getParameterCounts(expectedParameters);
-  const actualCounts = getParameterCounts(packet.entries.map((entry) => entry.parameter));
-  for (const [parameter, expectedCount] of expectedCounts) {
-    if (((_a = actualCounts.get(parameter)) != null ? _a : 0) < expectedCount) {
-      throw new Error(`Response from ${host} is missing parameter 0x${parameter.toString(16).padStart(4, "0")}`);
-    }
+function validateResponseDeviceId(bytes, expectedDeviceId, host) {
+  if (!(0, import_node_buffer.isAscii)(bytes) || (0, import_siku_protocol.decodeAscii)(bytes).toUpperCase() !== expectedDeviceId.toUpperCase()) {
+    throw new Error(`Device ID mismatch in response from ${host}`);
   }
 }
-async function executeRequestWithRetries(host, port, payload, timeoutMs, localPort, retryDelaysMs, expectedDeviceId, expectedParameters, signal, dependencies) {
-  var _a;
-  const request = (_a = dependencies.requestOnce) != null ? _a : ((targetHost, targetPort, requestPayload, requestTimeoutMs, requestLocalPort, requestSignal) => requestOnce(
-    targetHost,
-    targetPort,
-    requestPayload,
-    requestTimeoutMs,
-    requestLocalPort,
-    dependencies.bindRequestSocket,
-    requestSignal
-  ));
+function parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts) {
+  const packet = (0, import_siku_protocol.parsePacket)(message, { unicastResponse: true });
+  if (!packet.checksumValid) {
+    throw new Error(`Invalid checksum in response from ${host}`);
+  }
+  validateResponseDeviceId(packet.deviceIdBytes, expectedDeviceId, host);
+  const remaining = new Map(expectedCounts);
+  for (const { parameter, value, unsupported } of packet.entries) {
+    if (!unsupported && parameter === import_siku_constants.SIKU_PARAMETER_DEVICE_ID) {
+      validateResponseDeviceId(value, expectedDeviceId, host);
+    }
+    const count = remaining.get(parameter);
+    if (count === void 0) {
+      throw new Error(
+        `Response from ${host} contains unexpected parameter 0x${parameter.toString(16).padStart(4, "0")}`
+      );
+    }
+    if (count === 1) {
+      remaining.delete(parameter);
+    } else {
+      remaining.set(parameter, count - 1);
+    }
+  }
+  const [missing] = remaining.keys();
+  if (missing !== void 0) {
+    throw new Error(`Response from ${host} is missing parameter 0x${missing.toString(16).padStart(4, "0")}`);
+  }
+  return packet;
+}
+function createResponseWindow(host, port, operation, parseResponse) {
+  let discarded = 0;
+  let lastRejection;
+  let incompleteEcho;
+  const discard = (reason) => {
+    discarded++;
+    lastRejection = reason;
+    return void 0;
+  };
+  const parse = (message, canWait) => {
+    const packet = parseResponse(message);
+    const empty = packet.entries.find((entry) => !entry.unsupported && entry.value.length === 0);
+    if (!empty) {
+      return packet;
+    }
+    if (operation === import_siku_constants.SikuFunction.ReadWrite) {
+      if (!canWait) {
+        return packet;
+      }
+      incompleteEcho = packet;
+    }
+    throw new Error(`Empty value for parameter 0x${empty.parameter.toString(16).padStart(4, "0")} from ${host}`);
+  };
+  return {
+    accept(message, remoteInfo) {
+      if (remoteInfo.address !== host || remoteInfo.port !== port) {
+        return discard(`Unexpected UDP source ${remoteInfo.address}:${remoteInfo.port}`);
+      }
+      try {
+        return parse(message, true);
+      } catch (error) {
+        return discard(error instanceof Error ? error.message : String(error));
+      }
+    },
+    parseSingle(message) {
+      return parse(message, false);
+    },
+    get incompleteEcho() {
+      return incompleteEcho;
+    },
+    get discardSummary() {
+      return lastRejection ? `; discarded ${discarded} response(s), last: ${lastRejection}` : "";
+    }
+  };
+}
+async function executeRequestWithRetries(options, operation, payload, dependencies) {
+  const {
+    host,
+    port = import_siku_constants.SIKU_DEFAULT_PORT,
+    localPort = port,
+    timeoutMs = import_siku_constants.SIKU_REQUEST_TIMEOUT_MS,
+    retryDelaysMs = import_siku_constants.SIKU_REQUEST_RETRY_DELAYS_MS,
+    deviceId,
+    signal
+  } = options;
+  const expectedCounts = getParameterCounts(options.parameters.map((entry) => entry.parameter));
+  const responseWindow = createResponseWindow(
+    host,
+    port,
+    operation,
+    (message) => parseCorrelatedResponse(message, host, deviceId, expectedCounts)
+  );
   let lastError;
   for (const retryDelay of retryDelaysMs) {
     try {
@@ -279,23 +371,25 @@ async function executeRequestWithRetries(host, port, payload, timeoutMs, localPo
       if (retryDelay > 0) {
         await waitForDelay(retryDelay, dependencies.timer, signal);
       }
-      const response = await request(host, port, payload, timeoutMs, localPort, signal);
-      const parsed = (0, import_siku_protocol.parsePacket)(response);
-      if (!parsed.checksumValid) {
-        throw new Error(`Invalid checksum in response from ${host}`);
+      if (dependencies.requestOnce) {
+        const message = await dependencies.requestOnce(host, port, payload, timeoutMs, localPort, signal);
+        return responseWindow.parseSingle(message);
       }
-      if (parsed.functionCode !== import_siku_constants.SikuFunction.Response) {
-        throw new Error(
-          `Unexpected function code 0x${parsed.functionCode.toString(16).padStart(2, "0")} in response from ${host}`
-        );
-      }
-      validateResponseCorrelation(parsed, host, expectedDeviceId, expectedParameters);
-      return parsed;
+      return await requestOnce(
+        host,
+        port,
+        payload,
+        timeoutMs,
+        localPort,
+        responseWindow,
+        dependencies.bindRequestSocket,
+        signal
+      );
     } catch (error) {
-      if (isAbortError(error)) {
+      if (isAbortError(error) || responseWindow.incompleteEcho) {
         throw error;
       }
-      lastError = error;
+      lastError = error instanceof Error ? error : new Error(String(error));
     }
   }
   throw lastError != null ? lastError : new Error(`Unable to communicate with ${host}`);
@@ -314,8 +408,12 @@ class RequestTimeoutError extends Error {
 class RtcTimeEchoMismatch extends Error {
 }
 function validateWriteEcho(packet, parameters, host) {
+  var _a;
+  const remaining = new Set(packet.entries);
   for (const parameter of parameters) {
-    const entry = packet.entries.find((responseEntry) => responseEntry.parameter === parameter.parameter);
+    const expectedValue = normalizeWriteValue(parameter.value);
+    const candidates = [...remaining].filter((entry2) => entry2.parameter === parameter.parameter);
+    const entry = (_a = candidates.find((candidate) => candidate.value.equals(expectedValue))) != null ? _a : candidates[0];
     if (!entry) {
       throw new Error(
         `Write response from ${host} does not contain parameter 0x${parameter.parameter.toString(16).padStart(4, "0")}`
@@ -326,7 +424,7 @@ function validateWriteEcho(packet, parameters, host) {
         `Write response from ${host} marked parameter 0x${parameter.parameter.toString(16).padStart(4, "0")} as unsupported`
       );
     }
-    const expectedValue = normalizeWriteValue(parameter.value);
+    remaining.delete(entry);
     if (!entry.value.equals(expectedValue)) {
       const EchoError = parameter.parameter === import_siku_constants.SIKU_PARAMETER_RTC_TIME ? RtcTimeEchoMismatch : Error;
       throw new EchoError(
@@ -370,36 +468,12 @@ function parseDiscoveryResponse(message, remoteInfo, receivedAt = /* @__PURE__ *
   };
 }
 async function readDevicePacket(options, dependencies = {}) {
-  var _a, _b, _c, _d, _e;
   const payload = (0, import_siku_protocol.buildReadPacket)(options.deviceId, options.password, options.parameters);
-  return executeRequestWithRetries(
-    options.host,
-    (_a = options.port) != null ? _a : import_siku_constants.SIKU_DEFAULT_PORT,
-    payload,
-    (_b = options.timeoutMs) != null ? _b : import_siku_constants.SIKU_REQUEST_TIMEOUT_MS,
-    (_d = (_c = options.localPort) != null ? _c : options.port) != null ? _d : import_siku_constants.SIKU_DEFAULT_PORT,
-    (_e = options.retryDelaysMs) != null ? _e : import_siku_constants.SIKU_REQUEST_RETRY_DELAYS_MS,
-    options.deviceId,
-    options.parameters.map((parameter) => parameter.parameter),
-    options.signal,
-    dependencies
-  );
+  return executeRequestWithRetries(options, import_siku_constants.SikuFunction.Read, payload, dependencies);
 }
 async function writeDevicePacket(options, dependencies = {}) {
-  var _a, _b, _c, _d, _e;
   const payload = (0, import_siku_protocol.buildWritePacket)(options.deviceId, options.password, import_siku_constants.SikuFunction.ReadWrite, options.parameters);
-  const packet = await executeRequestWithRetries(
-    options.host,
-    (_a = options.port) != null ? _a : import_siku_constants.SIKU_DEFAULT_PORT,
-    payload,
-    (_b = options.timeoutMs) != null ? _b : import_siku_constants.SIKU_REQUEST_TIMEOUT_MS,
-    (_d = (_c = options.localPort) != null ? _c : options.port) != null ? _d : import_siku_constants.SIKU_DEFAULT_PORT,
-    (_e = options.retryDelaysMs) != null ? _e : import_siku_constants.SIKU_REQUEST_RETRY_DELAYS_MS,
-    options.deviceId,
-    options.parameters.map((parameter) => parameter.parameter),
-    options.signal,
-    dependencies
-  );
+  const packet = await executeRequestWithRetries(options, import_siku_constants.SikuFunction.ReadWrite, payload, dependencies);
   validateWriteEcho(packet, options.parameters, options.host);
   return packet;
 }

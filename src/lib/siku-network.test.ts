@@ -1,8 +1,18 @@
+import { rejects } from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { expect } from 'chai';
-import { buildDiscoveryPacket, buildPacket, decodeUnsignedLE, parsePacket } from './siku-protocol';
+import { useFakeTimers } from 'sinon';
+import {
+    buildDiscoveryPacket,
+    buildPacket,
+    buildWritePayload,
+    calculateChecksum,
+    decodeUnsignedLE,
+    parsePacket,
+} from './siku-protocol';
 import { SikuFunction } from './siku-constants';
+import { buildScheduleReadRequestChunks } from './siku-schedule';
 import {
     discoverDevices,
     isDiscoverySelfEcho,
@@ -14,14 +24,14 @@ import {
     writeDevicePacket,
 } from './siku-network';
 
-class FakeDiscoverySocket extends EventEmitter {
+class FakeUdpSocket extends EventEmitter {
     public broadcastEnabled = false;
     public readonly sentPackets: Array<{ payload: Buffer; port: number; address: string }> = [];
     public closed = false;
 
     public constructor(
         private readonly boundPort: number,
-        private readonly onSend?: (socket: FakeDiscoverySocket, payload: Buffer, port: number, address: string) => void,
+        private readonly onSend?: (socket: FakeUdpSocket, payload: Buffer, port: number, address: string) => void,
     ) {
         super();
     }
@@ -49,19 +59,406 @@ class FakeDiscoverySocket extends EventEmitter {
     }
 }
 
-class FakeUnresponsiveRequestSocket extends EventEmitter {
-    public readonly sentPackets: Array<{ payload: Buffer; port: number; address: string }> = [];
-    public closed = false;
+describe('SIKU unicast receive window', () => {
+    const target = { host: '192.0.2.1', deviceId: '0123456789ABCDEF', password: '1111', retryDelaysMs: [0] };
+    const remote = { address: target.host, port: 4000 };
+    const response = (bytes: number[] | Buffer, id: string | Buffer = target.deviceId): Buffer =>
+        buildPacket(id, '', SikuFunction.Response, Buffer.from(bytes));
 
-    public send(buffer: Buffer, port: number, address: string, callback: (error: Error | null) => void): void {
-        this.sentPackets.push({ payload: Buffer.from(buffer), port, address });
-        callback(null);
+    async function readPowerValue(...datagrams: Buffer[]): Promise<Buffer> {
+        const socket = new FakeUdpSocket(4000, socket => {
+            for (const datagram of datagrams) {
+                socket.emit('message', datagram, remote);
+            }
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+        expect(socket.sentPackets).to.have.lengthOf(1);
+        return packet.entries[0].value;
     }
 
-    public close(): void {
-        this.closed = true;
+    it('keeps listening after unrelated or malformed datagrams without resending the request', async () => {
+        const socket = new FakeUdpSocket(4000, (socket, request) => {
+            const stale = response([1, 0]);
+            socket.emit('message', stale, { ...remote, address: '192.0.2.2' });
+            socket.emit('message', stale, { ...remote, port: 4001 });
+            socket.emit('message', Buffer.from([0xfd]), remote);
+            const corrupt = response([1, 0]);
+            corrupt[corrupt.length - 1] ^= 0xff;
+            socket.emit('message', corrupt, remote);
+            socket.emit('message', request, remote);
+            socket.emit('message', response([0xfc, SikuFunction.Read, 1]), remote);
+            socket.emit('message', response([1, 0], '0123456789ABCDE0'), remote);
+            socket.emit('message', response([2, 3]), remote);
+            socket.emit('message', response([1, 0, 1, 0]), remote);
+            socket.emit('message', response([1, 1], target.deviceId.toLowerCase()), remote);
+        });
+
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries.map(entry => entry.value[0])).to.deep.equal([1]);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+        expect(socket.closed).to.equal(true);
+        expect(socket.listenerCount('message')).to.equal(0);
+    });
+
+    it('requires exact parameter multiplicities, allowing reordered entries and unsupported markers', async () => {
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([1, 0, 2, 2]), remote);
+            socket.emit('message', response([1, 0, 1, 0, 2, 2]), remote);
+            socket.emit('message', response([2, 3, 0xfd, 2, 1, 1]), remote);
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }, { parameter: 2 }, { parameter: 2 }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries.map(entry => entry.parameter)).to.deep.equal([2, 2, 1]);
+        expect(packet.entries[1].unsupported).to.equal(true);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('does not match non-ASCII device IDs that decode to the expected text', async () => {
+        const invalidId = Buffer.from(target.deviceId, 'ascii');
+        invalidId[0] |= 0x80;
+        const value = await readPowerValue(
+            response([1, 0], invalidId),
+            response([1, 1], target.deviceId.toLowerCase()),
+        );
+        expect(value[0]).to.equal(1);
+    });
+
+    it('does not copy control characters from the device ID into diagnostics', async () => {
+        const foreign = response([1, 0], `\r\n${target.deviceId.slice(2)}`);
+        await rejects(
+            readDevicePacket(
+                { ...target, parameters: [{ parameter: 1 }] },
+                { requestOnce: () => Promise.resolve(foreign) },
+            ),
+            { message: `Device ID mismatch in response from ${target.host}` },
+        );
+    });
+
+    it('checks the reported poll ID as well as the header before closing the socket', async () => {
+        const reported = Buffer.from(target.deviceId.toLowerCase(), 'ascii');
+        const nonAscii = Buffer.from(reported);
+        nonAscii[0] |= 0x80;
+        const socket = new FakeUdpSocket(4000, socket => {
+            for (const id of [Buffer.from('0123456789ABCDE0'), nonAscii, reported]) {
+                socket.emit('message', response([1, 1, 0xfe, id.length, 0x7c, ...id]), remote);
+            }
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }, { parameter: 0x7c }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries[1].value).to.deep.equal(reported);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('uses the matching header when the device ID parameter is unsupported', async () => {
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 0x7c }] },
+            { requestOnce: () => Promise.resolve(response([0xfd, 0x7c])) },
+        );
+        expect(packet.entries[0].unsupported).to.equal(true);
+    });
+
+    it('accepts a NUL-padded reported device ID without masking non-ASCII bytes', async () => {
+        const padded = Buffer.from(`${target.deviceId.toLowerCase()}\0`, 'ascii');
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 0x7c }] },
+            { requestOnce: () => Promise.resolve(response([0xfe, padded.length, 0x7c, ...padded])) },
+        );
+        expect(packet.entries[0].value).to.deep.equal(padded);
+    });
+
+    it('skips an empty value but still accepts a zero byte as a valid response', async () => {
+        const value = await readPowerValue(response([0xfe, 0, 1]), response([1, 0]));
+        expect(value).to.deep.equal(Buffer.from([0]));
+    });
+
+    it('rejects an oversized password field even when the checksum and payload match', async () => {
+        const valid = buildPacket(target.deviceId, '12345678', SikuFunction.Response, Buffer.from([1, 1]));
+        const offset = 4 + target.deviceId.length;
+        const invalid = Buffer.concat([valid.subarray(0, offset), Buffer.from([9, 0x39]), valid.subarray(offset + 1)]);
+        invalid[invalid.length - 3] = 0;
+        invalid.writeUInt16LE(calculateChecksum(invalid.subarray(0, -2)), invalid.length - 2);
+
+        expect((await readPowerValue(invalid, valid))[0]).to.equal(1);
+    });
+
+    it('rejects non-response function changes even without an intervening parameter', async () => {
+        const value = await readPowerValue(
+            response([1, 0, 0xfc, SikuFunction.Read]),
+            response([0xfc, SikuFunction.Read, 0xfc, SikuFunction.Response, 1, 0]),
+            response([0xfc, SikuFunction.Response, 1, 1]),
+        );
+        expect(value[0]).to.equal(1);
+    });
+
+    it('skips a repeated 16-entry schedule reply while waiting for the 12-entry chunk', async () => {
+        const [first, second] = buildScheduleReadRequestChunks();
+        const socket = new FakeUdpSocket(4000, socket => {
+            for (const chunk of [first, second]) {
+                const entries = chunk.map(({ parameter, requestValue }) => ({
+                    parameter,
+                    value: [...(requestValue ?? []), 1, 0, 30, 6],
+                }));
+                socket.emit('message', response(buildWritePayload(entries)), remote);
+            }
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: second },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries.map(entry => entry.value.subarray(0, 2))).to.deep.equal(
+            second.map(entry => entry.requestValue),
+        );
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('does not accept an old poll with extra parameters as a write confirmation', async () => {
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([1, 1, 2, 3]), remote);
+            socket.emit('message', response([1, 1]), remote);
+        });
+        const packet = await writeDevicePacket(
+            { ...target, parameters: [{ parameter: 1, value: [1] }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries.map(entry => entry.parameter)).to.deep.equal([1]);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('applies the same correlation rules to an injected single-response transport', async () => {
+        await rejects(
+            readDevicePacket(
+                { ...target, parameters: [{ parameter: 1 }] },
+                { requestOnce: () => Promise.resolve(response([1, 1, 2, 3])) },
+            ),
+            /unexpected parameter 0x0002/,
+        );
+    });
+
+    it('does not turn a correlated write echo mismatch into a write retry', async () => {
+        const socket = new FakeUdpSocket(4000, socket => socket.emit('message', response([1, 0]), remote));
+        await rejects(
+            writeDevicePacket(
+                { ...target, retryDelaysMs: [0, 0], parameters: [{ parameter: 1, value: [1] }] },
+                { bindRequestSocket: () => Promise.resolve(socket) },
+            ),
+            /Write response mismatch for parameter 0x0001/,
+        );
+
+        expect(socket.sentPackets).to.have.lengthOf(1);
+        expect(socket.closed).to.equal(true);
+    });
+
+    it('allows a complete write echo to follow an empty one within the same window', async () => {
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([0xfe, 0, 1]), remote);
+            socket.emit('message', response([1, 1]), remote);
+        });
+        const packet = await writeDevicePacket(
+            { ...target, parameters: [{ parameter: 1, value: [1] }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+        expect(packet.entries[0].value[0]).to.equal(1);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    for (const count of [1, 2]) {
+        it(`rejects an empty echo for occurrence ${count} at the deadline without resending`, async () => {
+            const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+            try {
+                const parameters = Array.from({ length: count }, () => ({ parameter: 1, value: [1] }));
+                const echo = response(count === 1 ? [0xfe, 0, 1] : [1, 1, 0xfe, 0, 1]);
+                const socket = new FakeUdpSocket(4000, socket => socket.emit('message', echo, remote));
+                const result = rejects(
+                    writeDevicePacket(
+                        { ...target, timeoutMs: 100, retryDelaysMs: [0, 0], parameters },
+                        { bindRequestSocket: () => Promise.resolve(socket) },
+                    ),
+                    /Write response mismatch for parameter 0x0001/,
+                );
+                await clock.tickAsync(99);
+                expect(socket.closed).to.equal(false);
+                await Promise.all([clock.tickAsync(101), result]);
+                expect(socket.sentPackets).to.have.lengthOf(1);
+                expect(socket.closed).to.equal(true);
+                expect(clock.countTimers()).to.equal(0);
+            } finally {
+                clock.restore();
+            }
+        });
     }
-}
+
+    it('matches each repeated write value once even if the device reorders the echoes', async () => {
+        const parameters = [1, 2].map(value => ({ parameter: 2, value: [value] }));
+        const packet = await writeDevicePacket(
+            { ...target, parameters },
+            { requestOnce: () => Promise.resolve(response([2, 2, 2, 1])) },
+        );
+        expect(packet.entries.map(entry => entry.value[0])).to.deep.equal([2, 1]);
+    });
+
+    it('does not suppress the next attempt for an empty value in an unrelated poll', async () => {
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        try {
+            const first = new FakeUdpSocket(4000, socket =>
+                socket.emit('message', response([0xfe, 0, 1, 2, 3]), remote),
+            );
+            const second = new FakeUdpSocket(4000, socket => socket.emit('message', response([1, 1]), remote));
+            const request = writeDevicePacket(
+                { ...target, timeoutMs: 100, retryDelaysMs: [0, 0], parameters: [{ parameter: 1, value: [1] }] },
+                { bindRequestSocket: () => Promise.resolve(first.closed ? second : first) },
+            );
+            await Promise.all([clock.tickAsync(100), request]);
+            expect(first.sentPackets).to.have.lengthOf(1);
+            expect(second.sentPackets).to.have.lengthOf(1);
+            expect(clock.countTimers()).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it('keeps the original deadline and the rejection reason even when the next attempt is silent', async () => {
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        try {
+            const first = new FakeUdpSocket(4000);
+            const second = new FakeUdpSocket(4000);
+            let attempts = 0;
+            const result = rejects(
+                readDevicePacket(
+                    { ...target, timeoutMs: 100, retryDelaysMs: [0, 0], parameters: [{ parameter: 1 }] },
+                    { bindRequestSocket: () => Promise.resolve(attempts++ === 0 ? first : second) },
+                ),
+                /timed out after 100 ms.*0x0002/,
+            );
+
+            await clock.tickAsync(99);
+            first.emit('message', response([2, 1]), remote);
+            expect(first.closed).to.equal(false);
+            await clock.tickAsync(1);
+            expect(first.closed).to.equal(true);
+            expect(second.sentPackets).to.have.lengthOf(1);
+            clock.tick(100);
+            await result;
+            expect(second.closed).to.equal(true);
+            expect(attempts).to.equal(2);
+            expect(clock.countTimers()).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it('rejects a datagram at the deadline even if the timeout callback has not run yet', async () => {
+        // Advance only the monotonic clock, as if the event loop were busy.
+        const clock = useFakeTimers({ toFake: ['performance'] });
+        try {
+            const socket = new FakeUdpSocket(4000, socket => {
+                clock.tick(100);
+                socket.emit('message', response([1, 1]), remote);
+            });
+            await rejects(
+                readDevicePacket(
+                    { ...target, timeoutMs: 100, parameters: [{ parameter: 1 }] },
+                    { bindRequestSocket: () => Promise.resolve(socket) },
+                ),
+                /timed out after 100 ms/,
+            );
+            expect(socket.closed).to.equal(true);
+            expect(socket.listenerCount('message')).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it('reports foreign UDP endpoints without parsing their payloads or extending the deadline', async () => {
+        const clock = useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        try {
+            const socket = new FakeUdpSocket(4000);
+            const result = rejects(
+                readDevicePacket(
+                    { ...target, timeoutMs: 100, parameters: [{ parameter: 1 }] },
+                    { bindRequestSocket: () => Promise.resolve(socket) },
+                ),
+                /timed out after 100 ms.*discarded 2 .*192\.0\.2\.1:4001/,
+            );
+            await clock.tickAsync(99);
+            socket.emit('message', Buffer.alloc(0), { ...remote, address: '192.0.2.2' });
+            socket.emit('message', Buffer.alloc(0), { ...remote, port: 4001 });
+            expect(socket.closed).to.equal(false);
+            clock.tick(1);
+            await result;
+            expect(socket.closed).to.equal(true);
+            expect(clock.countTimers()).to.equal(0);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it('still aborts immediately after a rejected datagram and cleans up the socket', async () => {
+        const controller = new AbortController();
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([2, 1]), remote);
+            controller.abort();
+        });
+        await rejects(
+            readDevicePacket(
+                { ...target, signal: controller.signal, parameters: [{ parameter: 1 }] },
+                { bindRequestSocket: () => Promise.resolve(socket) },
+            ),
+            { name: 'AbortError' },
+        );
+
+        expect(socket.closed).to.equal(true);
+        expect(socket.listenerCount('message')).to.equal(0);
+        expect(() => socket.emit('error', new Error('late socket error'))).not.to.throw();
+    });
+
+    it('propagates a socket error after an unrelated datagram instead of waiting for a timeout', async () => {
+        const failure = Object.freeze(new Error('interface unavailable'));
+        const socket = new FakeUdpSocket(4000, socket => {
+            socket.emit('message', response([2, 1]), remote);
+            socket.emit('error', failure);
+        });
+        await rejects(
+            readDevicePacket(
+                { ...target, parameters: [{ parameter: 1 }] },
+                { bindRequestSocket: () => Promise.resolve(socket) },
+            ),
+            error => error === failure,
+        );
+        expect(socket.closed).to.equal(true);
+        expect(socket.listenerCount('message')).to.equal(0);
+    });
+
+    it('closes the socket even if sending throws synchronously', async () => {
+        const socket = new FakeUdpSocket(4000);
+        socket.send = () => {
+            throw new Error('send failed');
+        };
+        await rejects(
+            readDevicePacket(
+                { ...target, parameters: [{ parameter: 1 }] },
+                { bindRequestSocket: () => Promise.resolve(socket) },
+            ),
+            /send failed/,
+        );
+        expect(socket.closed).to.equal(true);
+        expect(socket.listenerCount('message')).to.equal(0);
+    });
+});
 
 describe('SIKU network helpers', () => {
     const discoveryResponseHex =
@@ -163,7 +560,7 @@ describe('SIKU network helpers', () => {
 
     it('discovers devices through the injected UDP socket without keeping the local broadcast echo', async () => {
         const discoveryPacket = buildDiscoveryPacket();
-        const fakeSocket = new FakeDiscoverySocket(4000, socket => {
+        const fakeSocket = new FakeUdpSocket(4000, socket => {
             socket.emit('message', Buffer.from(discoveryPacket), {
                 address: '192.168.55.51',
                 family: 'IPv4',
@@ -209,7 +606,7 @@ describe('SIKU network helpers', () => {
     });
 
     it('sends multiple password candidates within one shared discovery window', async () => {
-        const fakeSocket = new FakeDiscoverySocket(4000, socket => {
+        const fakeSocket = new FakeUdpSocket(4000, socket => {
             socket.emit('message', Buffer.from(discoveryResponseHex, 'hex'), {
                 address: '192.168.55.46',
                 family: 'IPv4',
@@ -240,7 +637,7 @@ describe('SIKU network helpers', () => {
     });
 
     it('rejects a discovery socket error after binding and always closes the socket', async () => {
-        const fakeSocket = new FakeDiscoverySocket(4000, socket => {
+        const fakeSocket = new FakeUdpSocket(4000, socket => {
             queueMicrotask(() => socket.emit('error', new Error('discovery interface failed')));
         });
         let thrownError: Error | undefined;
@@ -265,7 +662,7 @@ describe('SIKU network helpers', () => {
     });
 
     it('aborts an active discovery immediately and closes its socket', async () => {
-        const fakeSocket = new FakeDiscoverySocket(4000);
+        const fakeSocket = new FakeUdpSocket(4000);
         const controller = new AbortController();
         const discoveryPromise = discoverDevices(
             {
@@ -468,7 +865,7 @@ describe('SIKU network helpers', () => {
     });
 
     it('rejects unanswered UDP requests after the configured timeout and cleans up the socket', async () => {
-        const fakeSocket = new FakeUnresponsiveRequestSocket();
+        const fakeSocket = new FakeUdpSocket(0);
         let thrownError: Error | undefined;
 
         try {
@@ -498,7 +895,7 @@ describe('SIKU network helpers', () => {
     });
 
     it('aborts an active UDP request immediately during adapter shutdown', async () => {
-        const fakeSocket = new FakeUnresponsiveRequestSocket();
+        const fakeSocket = new FakeUdpSocket(0);
         const controller = new AbortController();
         let thrownError: Error | undefined;
 
