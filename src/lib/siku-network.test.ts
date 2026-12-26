@@ -142,6 +142,32 @@ describe('SIKU unicast receive window', () => {
         );
     });
 
+    it('checks the reported poll ID as well as the header before closing the socket', async () => {
+        const reported = Buffer.from(target.deviceId.toLowerCase(), 'ascii');
+        const nonAscii = Buffer.from(reported);
+        nonAscii[0] |= 0x80;
+        const socket = new FakeUdpSocket(4000, socket => {
+            for (const id of [Buffer.from('0123456789ABCDE0'), nonAscii, reported]) {
+                socket.emit('message', response([1, 1, 0xfe, id.length, 0x7c, ...id]), remote);
+            }
+        });
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 1 }, { parameter: 0x7c }] },
+            { bindRequestSocket: () => Promise.resolve(socket) },
+        );
+
+        expect(packet.entries[1].value).to.deep.equal(reported);
+        expect(socket.sentPackets).to.have.lengthOf(1);
+    });
+
+    it('uses the matching header when the device ID parameter is unsupported', async () => {
+        const packet = await readDevicePacket(
+            { ...target, parameters: [{ parameter: 0x7c }] },
+            { requestOnce: () => Promise.resolve(response([0xfd, 0x7c])) },
+        );
+        expect(packet.entries[0].unsupported).to.equal(true);
+    });
+
     it('skips an empty value but still accepts a zero byte as a valid response', async () => {
         const value = await readPowerValue(response([0xfe, 0, 1]), response([1, 0]));
         expect(value).to.deep.equal(Buffer.from([0]));

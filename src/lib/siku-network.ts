@@ -373,6 +373,13 @@ function getParameterCounts(parameters: readonly number[]): Map<number, number> 
     return counts;
 }
 
+function validateResponseDeviceId(bytes: Buffer, expectedDeviceId: string, host: string): void {
+    // Node's ASCII decoder drops the high bit, so check the original bytes first.
+    if (!isAscii(bytes) || bytes.toString('ascii').toUpperCase() !== expectedDeviceId.toUpperCase()) {
+        throw new Error(`Device ID mismatch in response from ${host}`);
+    }
+}
+
 function parseCorrelatedResponse(
     message: Buffer,
     host: string,
@@ -383,20 +390,17 @@ function parseCorrelatedResponse(
     if (!packet.checksumValid) {
         throw new Error(`Invalid checksum in response from ${host}`);
     }
-    // Node's ASCII decoder drops the high bit, so check the original bytes first.
-    if (!isAscii(packet.deviceIdBytes)) {
-        throw new Error(`Non-ASCII device ID in response from ${host}`);
-    }
-    if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
-        throw new Error(`Device ID mismatch in response from ${host}`);
-    }
+    validateResponseDeviceId(packet.deviceIdBytes, expectedDeviceId, host);
 
     // The shared port can receive delayed polls. Match the exact multiset, including
     // unsupported markers, without relying on the order in which the device replies.
     const remaining = new Map(expectedCounts);
-    for (const { parameter, size, unsupported } of packet.entries) {
-        if (!unsupported && size === 0) {
+    for (const { parameter, value, unsupported } of packet.entries) {
+        if (!unsupported && value.length === 0) {
             throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, '0')} from ${host}`);
+        }
+        if (!unsupported && parameter === SIKU_PARAMETER_DEVICE_ID) {
+            validateResponseDeviceId(value, expectedDeviceId, host);
         }
         const count = remaining.get(parameter);
         if (count === undefined) {

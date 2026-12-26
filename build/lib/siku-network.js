@@ -256,21 +256,24 @@ function getParameterCounts(parameters) {
   }
   return counts;
 }
+function validateResponseDeviceId(bytes, expectedDeviceId, host) {
+  if (!(0, import_node_buffer.isAscii)(bytes) || bytes.toString("ascii").toUpperCase() !== expectedDeviceId.toUpperCase()) {
+    throw new Error(`Device ID mismatch in response from ${host}`);
+  }
+}
 function parseCorrelatedResponse(message, host, expectedDeviceId, expectedCounts) {
   const packet = (0, import_siku_protocol.parsePacket)(message, { unicastResponse: true });
   if (!packet.checksumValid) {
     throw new Error(`Invalid checksum in response from ${host}`);
   }
-  if (!(0, import_node_buffer.isAscii)(packet.deviceIdBytes)) {
-    throw new Error(`Non-ASCII device ID in response from ${host}`);
-  }
-  if (packet.deviceIdText.toUpperCase() !== expectedDeviceId.toUpperCase()) {
-    throw new Error(`Device ID mismatch in response from ${host}`);
-  }
+  validateResponseDeviceId(packet.deviceIdBytes, expectedDeviceId, host);
   const remaining = new Map(expectedCounts);
-  for (const { parameter, size, unsupported } of packet.entries) {
-    if (!unsupported && size === 0) {
+  for (const { parameter, value, unsupported } of packet.entries) {
+    if (!unsupported && value.length === 0) {
       throw new Error(`Empty value for parameter 0x${parameter.toString(16).padStart(4, "0")} from ${host}`);
+    }
+    if (!unsupported && parameter === import_siku_constants.SIKU_PARAMETER_DEVICE_ID) {
+      validateResponseDeviceId(value, expectedDeviceId, host);
     }
     const count = remaining.get(parameter);
     if (count === void 0) {
