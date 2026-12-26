@@ -59,6 +59,16 @@ The current repository state targets a feature-complete **public beta** for loca
   - filter replacement indication
   - last discovery / last poll / last time check
 
+### Weekly schedule
+
+The adapter refreshes the week only when the device returns all 28 periods exactly once with valid
+speeds (0–3), hours (0–23) and minutes (0–59). Otherwise the last complete schedule and
+`diagnostics.lastScheduleRead` stay unchanged, and the next poll retries the refresh.
+
+Each edit first reads the selected period from the device. Only the edited field is replaced;
+ioBroker defaults and queued edits are never used as substitutes for the other fields. If the
+period cannot be verified, the adapter sends no write command and tries to reload the week.
+
 ## Device references
 
 The adapter is built for the SIKU RV V2 family such as **SIKU RV 50 W Pro WiFi V2**, compatible units from the **Oxxify smart** series and related devices in the same protocol family.
@@ -133,6 +143,8 @@ guard for configuration handling, not a security boundary against malicious code
 
 <!-- Release script placeholder for the next version. Keep this heading at the start of a line. -->
 ### **WORK IN PROGRESS**
+
+- Reject incomplete or invalid weekly schedules and read the current period before changing a single field.
 
 ### 0.2.4 (2026-09-29)
 

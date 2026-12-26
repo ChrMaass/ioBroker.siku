@@ -1,6 +1,6 @@
-import { SIKU_PARAMETER_SCHEDULE, SIKU_SCHEDULE_REFRESH_INTERVAL_MS } from './siku-constants';
+import { SIKU_PARAMETER_SCHEDULE, SIKU_SCHEDULE_REFRESH_INTERVAL_MS, SikuFunction } from './siku-constants';
 import type { SikuRelativeStateUpdate } from './siku-state-mapping';
-import type { ParsedSikuPacket, SikuReadRequestEntry, SikuWriteRequestEntry } from './siku-protocol';
+import type { ParsedSikuPacket, SikuPacketEntry, SikuReadRequestEntry, SikuWriteRequestEntry } from './siku-protocol';
 
 export type SikuScheduleDayKey = 'monday' | 'tuesday' | 'wednesday' | 'thursday' | 'friday' | 'saturday' | 'sunday';
 
@@ -21,13 +21,15 @@ export interface SikuScheduleStateDefinition {
     common: Partial<ioBroker.StateCommon>;
 }
 
-export interface SikuScheduleSnapshotState {
-    relativeId: string;
-    value: ioBroker.StateValue;
-    acknowledged: boolean;
-    /** True only while this adapter instance is actively processing the matching user write. */
-    pending?: boolean;
+interface ScheduleReadRequest extends SikuReadRequestEntry {
+    requestValue: Buffer;
 }
+
+const SCHEDULE_FIELDS = {
+    speed: { offset: 2, max: 3, name: 'Schedule speed' },
+    endHour: { offset: 5, max: 23, name: 'Schedule end hour' },
+    endMinute: { offset: 4, max: 59, name: 'Schedule end minute' },
+} as const;
 
 const SIKU_SCHEDULE_DAYS: readonly SikuScheduleDayDefinition[] = [
     { key: 'monday', number: 1, name: 'Monday' },
@@ -62,7 +64,7 @@ function buildScheduleStateDefinitions(): SikuScheduleStateDefinition[] {
                         read: true,
                         write: true,
                         min: 0,
-                        max: 3,
+                        max: SCHEDULE_FIELDS.speed.max,
                         def: 0,
                     },
                 },
@@ -79,7 +81,7 @@ function buildScheduleStateDefinitions(): SikuScheduleStateDefinition[] {
                         read: true,
                         write: true,
                         min: 0,
-                        max: 23,
+                        max: SCHEDULE_FIELDS.endHour.max,
                         def: 0,
                     },
                 },
@@ -96,7 +98,7 @@ function buildScheduleStateDefinitions(): SikuScheduleStateDefinition[] {
                         read: true,
                         write: true,
                         min: 0,
-                        max: 59,
+                        max: SCHEDULE_FIELDS.endMinute.max,
                         def: 0,
                     },
                 },
@@ -116,40 +118,10 @@ function getScheduleDayByNumber(dayNumber: number): SikuScheduleDayDefinition | 
     return SIKU_SCHEDULE_DAYS.find(day => day.number === dayNumber);
 }
 
-function parseScheduleEntryValue(value: Buffer): {
-    day: SikuScheduleDayDefinition;
-    periodNumber: number;
-    speed: number;
-    endMinute: number;
-    endHour: number;
-} | null {
-    if (value.length !== 6) {
-        return null;
-    }
-
-    const day = getScheduleDayByNumber(value[0]);
-    const periodNumber = value[1];
-    if (!day || periodNumber < 1 || periodNumber > 4) {
-        return null;
-    }
-
-    return {
-        day,
-        periodNumber,
-        speed: value[2],
-        endMinute: value[4],
-        endHour: value[5],
-    };
-}
-
-function validateScheduleInteger(
-    value: ioBroker.StateValue,
-    minimum: number,
-    maximum: number,
-    fieldName: string,
-): number {
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < minimum || value > maximum) {
-        throw new Error(`${fieldName} must be an integer between ${minimum} and ${maximum}`);
+function validateScheduleInteger(value: ioBroker.StateValue, field: SikuScheduleField): number {
+    const { max, name } = SCHEDULE_FIELDS[field];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
+        throw new Error(`${name} must be an integer between 0 and ${max}`);
     }
 
     return value;
@@ -176,13 +148,17 @@ export function isScheduleStateId(relativeId: string): boolean {
     return SIKU_SCHEDULE_STATE_DEFINITION_MAP.has(relativeId);
 }
 
-export function buildScheduleReadRequests(): SikuReadRequestEntry[] {
+function periodRequest(dayNumber: number, periodNumber: number): ScheduleReadRequest {
+    return {
+        parameter: SIKU_PARAMETER_SCHEDULE,
+        valueSize: 2,
+        requestValue: Buffer.from([dayNumber, periodNumber]),
+    };
+}
+
+export function buildScheduleReadRequests(): ScheduleReadRequest[] {
     return SIKU_SCHEDULE_DAYS.flatMap(day =>
-        SIKU_SCHEDULE_PERIODS.map(periodNumber => ({
-            parameter: SIKU_PARAMETER_SCHEDULE,
-            valueSize: 2,
-            requestValue: Buffer.from([day.number, periodNumber]),
-        })),
+        SIKU_SCHEDULE_PERIODS.map(periodNumber => periodRequest(day.number, periodNumber)),
     );
 }
 
@@ -193,28 +169,60 @@ export function buildScheduleReadRequests(): SikuReadRequestEntry[] {
  * a 256-byte maximum packet size. Two chunks retain broad device compatibility without issuing one
  * UDP request per weekday.
  */
-export function buildScheduleReadRequestChunks(): SikuReadRequestEntry[][] {
+export function buildScheduleReadRequestChunks(): ScheduleReadRequest[][] {
     const requests = buildScheduleReadRequests();
-    return [
-        requests.filter(entry => (entry.requestValue?.[0] ?? 0) <= 4),
-        requests.filter(entry => (entry.requestValue?.[0] ?? 0) >= 5),
-    ];
+    return [requests.filter(entry => entry.requestValue[0] <= 4), requests.filter(entry => entry.requestValue[0] >= 5)];
+}
+
+function validateScheduleEntry(entry: SikuPacketEntry): void {
+    if (
+        entry.parameter !== SIKU_PARAMETER_SCHEDULE ||
+        entry.unsupported ||
+        entry.functionCode !== SikuFunction.Response ||
+        entry.value.length !== 6
+    ) {
+        throw new Error('Invalid or unsupported schedule response');
+    }
+
+    validateScheduleInteger(entry.value[SCHEDULE_FIELDS.speed.offset], 'speed');
+    validateScheduleInteger(entry.value[SCHEDULE_FIELDS.endHour.offset], 'endHour');
+    validateScheduleInteger(entry.value[SCHEDULE_FIELDS.endMinute.offset], 'endMinute');
 }
 
 /**
- * Reads all schedule chunks sequentially and returns them only as one complete snapshot.
+ * The parameter number is identical for every period. Match each selector exactly once,
+ * in any order, before accepting a weekly chunk or a single-period read/write response.
  *
- * Keeping the partial result local ensures callers cannot accidentally apply one half of a weekly
- * schedule when a later UDP request fails.
+ * @param packet Device response for this request
+ * @param requests Day/period selectors sent to the device
+ */
+function validateScheduleResponse(packet: ParsedSikuPacket, requests: readonly ScheduleReadRequest[]): void {
+    const missing = new Set(requests.map(request => request.requestValue.toString('hex')));
+    for (const entry of packet.entries) {
+        validateScheduleEntry(entry);
+        const { value } = entry;
+        if (!missing.delete(value.toString('hex', 0, 2))) {
+            throw new Error(`Unexpected or duplicate schedule period ${value[0]}/${value[1]}`);
+        }
+    }
+    if (missing.size) {
+        throw new Error(`Incomplete schedule response: ${missing.size} missing period(s)`);
+    }
+}
+
+/**
+ * Keep both chunks local until every requested period has been verified.
  *
  * @param readChunk Reads one response-size-safe schedule chunk.
  */
-export async function readCompleteSchedulePackets<T>(
-    readChunk: (parameters: SikuReadRequestEntry[]) => Promise<T>,
-): Promise<T[]> {
-    const packets: T[] = [];
+export async function readCompleteSchedulePackets(
+    readChunk: (parameters: ScheduleReadRequest[]) => Promise<ParsedSikuPacket>,
+): Promise<ParsedSikuPacket[]> {
+    const packets: ParsedSikuPacket[] = [];
     for (const parameters of buildScheduleReadRequestChunks()) {
-        packets.push(await readChunk(parameters));
+        const packet = await readChunk(parameters);
+        validateScheduleResponse(packet, parameters);
+        packets.push(packet);
     }
     return packets;
 }
@@ -233,91 +241,51 @@ export function shouldRefreshSchedule(
 }
 
 export function decodeScheduleUpdates(packet: ParsedSikuPacket): SikuRelativeStateUpdate[] {
-    const updates: SikuRelativeStateUpdate[] = [];
-
-    for (const entry of packet.entries) {
-        if (entry.parameter !== SIKU_PARAMETER_SCHEDULE || entry.unsupported) {
-            continue;
+    return packet.entries.flatMap(entry => {
+        validateScheduleEntry(entry);
+        const { value } = entry;
+        const day = getScheduleDayByNumber(value[0]);
+        const periodNumber = value[1];
+        if (!day || periodNumber < 1 || periodNumber > 4) {
+            throw new Error(`Invalid schedule period ${value[0]}/${periodNumber}`);
         }
-
-        const parsed = parseScheduleEntryValue(entry.value);
-        if (!parsed) {
-            continue;
-        }
-
-        const baseRelativeId = `schedule.${parsed.day.key}.p${parsed.periodNumber}`;
-        updates.push(
-            { relativeId: `${baseRelativeId}.speed`, value: parsed.speed },
-            { relativeId: `${baseRelativeId}.endHour`, value: parsed.endHour },
-            { relativeId: `${baseRelativeId}.endMinute`, value: parsed.endMinute },
-        );
-    }
-
-    return updates;
+        const baseId = `schedule.${day.key}.p${periodNumber}`;
+        return [
+            { relativeId: `${baseId}.speed`, value: value[SCHEDULE_FIELDS.speed.offset] },
+            { relativeId: `${baseId}.endHour`, value: value[SCHEDULE_FIELDS.endHour.offset] },
+            { relativeId: `${baseId}.endMinute`, value: value[SCHEDULE_FIELDS.endMinute.offset] },
+        ];
+    });
 }
 
-export function getScheduleSnapshotStateIds(relativeId: string): string[] {
-    const definition = getScheduleStateDefinition(relativeId);
-    if (!definition) {
-        return [];
-    }
-
-    const baseRelativeId = `schedule.${definition.dayKey}.p${definition.periodNumber}`;
-    return [`${baseRelativeId}.speed`, `${baseRelativeId}.endHour`, `${baseRelativeId}.endMinute`];
-}
-
-export function buildScheduleWriteRequest(
+/**
+ * Called inside the device queue. Even an acknowledged ioBroker state can still be a
+ * substitute (q=32) or a value from a previous run. Read the actual period immediately
+ * before the write and replace only the requested byte, preserving the reserved byte.
+ *
+ * @param relativeId Schedule state changed by the user
+ * @param value New value for that field
+ * @param readPeriod Read the current period from the target device
+ * @param writePeriod Write the period and return the verified device echo
+ */
+export async function writeScheduleField(
     relativeId: string,
-    values: Record<string, ioBroker.StateValue>,
-): SikuWriteRequestEntry {
+    value: ioBroker.StateValue,
+    readPeriod: (parameters: ScheduleReadRequest[]) => Promise<ParsedSikuPacket>,
+    writePeriod: (request: SikuWriteRequestEntry) => Promise<ParsedSikuPacket>,
+): Promise<SikuRelativeStateUpdate[]> {
     const definition = getScheduleStateDefinition(relativeId);
     if (!definition) {
         throw new Error(`State ${relativeId} is not a schedule state`);
     }
 
-    const baseRelativeId = `schedule.${definition.dayKey}.p${definition.periodNumber}`;
-    const speed = validateScheduleInteger(values[`${baseRelativeId}.speed`], 0, 3, 'Schedule speed');
-    const endHour = validateScheduleInteger(values[`${baseRelativeId}.endHour`], 0, 23, 'Schedule end hour');
-    const endMinute = validateScheduleInteger(values[`${baseRelativeId}.endMinute`], 0, 59, 'Schedule end minute');
-
-    return {
-        parameter: SIKU_PARAMETER_SCHEDULE,
-        value: Buffer.from([definition.dayNumber, definition.periodNumber, speed, 0x00, endMinute, endHour]),
-    };
-}
-
-/**
- * Builds a complete schedule write from confirmed or actively pending sibling states.
- *
- * The state currently changed by the user is expected to be unacknowledged. Another
- * unacknowledged sibling is accepted only when this adapter instance is actively
- * processing that write. This coalesces quick UI changes while preventing stale values
- * left behind by an earlier failed write from being replayed.
- *
- * @param relativeId - Schedule state currently changed by the user
- * @param value - New user-provided value
- * @param snapshotStates - Current period snapshot read from ioBroker
- */
-export function buildScheduleWriteRequestFromSnapshot(
-    relativeId: string,
-    value: ioBroker.StateValue,
-    snapshotStates: readonly SikuScheduleSnapshotState[],
-): SikuWriteRequestEntry {
-    const expectedStateIds = getScheduleSnapshotStateIds(relativeId);
-    const statesById = new Map(snapshotStates.map(state => [state.relativeId, state]));
-    const values: Record<string, ioBroker.StateValue> = {};
-
-    for (const expectedStateId of expectedStateIds) {
-        const snapshot = statesById.get(expectedStateId);
-        if (!snapshot || snapshot.value === null || snapshot.value === undefined) {
-            throw new Error(`Schedule snapshot state ${expectedStateId} is missing or has no value`);
-        }
-        if (expectedStateId !== relativeId && !snapshot.acknowledged && !snapshot.pending) {
-            throw new Error(`Schedule snapshot state ${expectedStateId} is not acknowledged`);
-        }
-        values[expectedStateId] = snapshot.value;
-    }
-
-    values[relativeId] = value;
-    return buildScheduleWriteRequest(relativeId, values);
+    const replacement = validateScheduleInteger(value, definition.field);
+    const parameters = [periodRequest(definition.dayNumber, definition.periodNumber)];
+    const current = await readPeriod(parameters);
+    validateScheduleResponse(current, parameters);
+    const bytes = Buffer.from(current.entries[0].value);
+    bytes[SCHEDULE_FIELDS[definition.field].offset] = replacement;
+    const response = await writePeriod({ parameter: SIKU_PARAMETER_SCHEDULE, value: bytes });
+    validateScheduleResponse(response, parameters);
+    return decodeScheduleUpdates(response);
 }

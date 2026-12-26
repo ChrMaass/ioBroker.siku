@@ -1,20 +1,31 @@
+import { fail, rejects } from 'node:assert/strict';
 import { expect } from 'chai';
 import { SikuFunction } from './siku-constants';
-import { buildPacket, parsePacket } from './siku-protocol';
+import { buildPacket, buildWritePayload, parsePacket } from './siku-protocol';
 import {
     buildScheduleReadRequests,
     buildScheduleReadRequestChunks,
-    buildScheduleWriteRequest,
-    buildScheduleWriteRequestFromSnapshot,
     decodeScheduleUpdates,
-    getScheduleSnapshotStateIds,
     getScheduleStateDefinition,
     isScheduleStateId,
     readCompleteSchedulePackets,
     shouldRefreshSchedule,
+    writeScheduleField,
 } from './siku-schedule';
 
 describe('SIKU schedule helpers', () => {
+    function scheduleResponse(
+        parameters: ReturnType<typeof buildScheduleReadRequests>,
+    ): ReturnType<typeof parsePacket> {
+        const payload = buildWritePayload(
+            parameters.map(({ parameter, requestValue }) => ({
+                parameter,
+                value: Buffer.from([...requestValue, 3, 0, 59, 23]),
+            })),
+        );
+        return parsePacket(buildPacket('001800354353530B', '1111', SikuFunction.Response, payload));
+    }
+
     it('builds one extended read request per weekday and period', () => {
         const requests = buildScheduleReadRequests();
 
@@ -38,41 +49,79 @@ describe('SIKU schedule helpers', () => {
         expect(chunks.flat()).to.deep.equal(buildScheduleReadRequests());
         expect(chunks[0]).to.have.lengthOf(16);
         expect(chunks[1]).to.have.lengthOf(12);
-        expect(chunks[0].every(entry => (entry.requestValue?.[0] ?? 0) <= 4)).to.equal(true);
-        expect(chunks[1].every(entry => (entry.requestValue?.[0] ?? 0) >= 5)).to.equal(true);
+        expect(chunks[0].every(entry => entry.requestValue[0] <= 4)).to.equal(true);
+        expect(chunks[1].every(entry => entry.requestValue[0] >= 5)).to.equal(true);
     });
 
-    it('returns schedule packets only after every chunk was read successfully', async () => {
+    it('returns all 84 distinct schedule states only after both chunks were verified', async () => {
         const calls: number[] = [];
         const packets = await readCompleteSchedulePackets(parameters => {
             calls.push(parameters.length);
-            return Promise.resolve(`packet-${calls.length}`);
+            return Promise.resolve(scheduleResponse(parameters));
         });
 
         expect(calls).to.deep.equal([16, 12]);
-        expect(packets).to.deep.equal(['packet-1', 'packet-2']);
+        const updates = packets.flatMap(decodeScheduleUpdates);
+        expect(updates).to.have.lengthOf(84);
+        expect(new Set(updates.map(update => update.relativeId)).size).to.equal(84);
     });
 
     it('rejects the complete schedule read instead of exposing partial packets', async () => {
         const calls: number[] = [];
-        let returnedPackets: string[] | undefined;
-        let thrownError: Error | undefined;
-
-        try {
-            returnedPackets = await readCompleteSchedulePackets(parameters => {
+        await rejects(
+            readCompleteSchedulePackets(parameters => {
                 calls.push(parameters.length);
                 if (calls.length === 2) {
                     return Promise.reject(new Error('second chunk failed'));
                 }
-                return Promise.resolve('partial-packet');
-            });
-        } catch (error) {
-            thrownError = error as Error;
-        }
+                return Promise.resolve(scheduleResponse(parameters));
+            }),
+            /second chunk failed/,
+        );
 
         expect(calls).to.deep.equal([16, 12]);
-        expect(returnedPackets).to.equal(undefined);
-        expect(thrownError?.message).to.equal('second chunk failed');
+    });
+
+    for (const [reason, bytes] of [
+        ['duplicate period replacing another entry', [5, 2, 1, 0, 30, 8]],
+        ['period from another chunk', [4, 1, 1, 0, 30, 8]],
+        ['write-only weekday', [8, 1, 1, 0, 30, 8]],
+        ['invalid period', [5, 0, 1, 0, 30, 8]],
+        ['invalid speed', [5, 1, 4, 0, 30, 8]],
+        ['invalid minute', [5, 1, 1, 0, 60, 8]],
+        ['invalid hour', [5, 1, 1, 0, 30, 24]],
+        ['truncated period', [5, 1, 1, 0, 30]],
+    ] as const) {
+        it(`rejects the entire week: ${reason}`, async () => {
+            const read = readCompleteSchedulePackets(parameters => {
+                const packet = scheduleResponse(parameters);
+                if (parameters[0].requestValue[0] === 5) {
+                    packet.entries[0].value = Buffer.from(bytes);
+                }
+                return Promise.resolve(packet);
+            });
+            await rejects(read, /schedule/i);
+        });
+    }
+
+    it('rejects missing, additional and unsupported entries, including a non-response function', async () => {
+        for (const problem of ['missing', 'extra', 'unsupported', 'wrong function']) {
+            const read = readCompleteSchedulePackets(parameters => {
+                const packet = scheduleResponse(parameters);
+                const first = packet.entries[0];
+                if (problem === 'missing') {
+                    packet.entries.pop();
+                } else if (problem === 'extra') {
+                    packet.entries.push(first);
+                } else if (problem === 'unsupported') {
+                    first.unsupported = true;
+                } else {
+                    first.functionCode = SikuFunction.Read;
+                }
+                return Promise.resolve(packet);
+            });
+            await rejects(read, /schedule/i);
+        }
     });
 
     it('refreshes schedules on startup, after 15 minutes, after a failed read or after clock rollback', () => {
@@ -106,20 +155,27 @@ describe('SIKU schedule helpers', () => {
         expect(asMap.get('schedule.monday.p2.endMinute')).to.equal(45);
     });
 
-    it('builds full 6-byte schedule write requests from the current period snapshot', () => {
-        expect(
-            buildScheduleWriteRequest('schedule.monday.p2.endMinute', {
-                'schedule.monday.p2.speed': 3,
-                'schedule.monday.p2.endHour': 9,
-                'schedule.monday.p2.endMinute': 45,
-            }),
-        ).to.deep.equal({
-            parameter: 0x0077,
-            value: Buffer.from([0x01, 0x02, 0x03, 0x00, 0x2d, 0x09]),
-        });
+    it('changes only the selected byte of a fresh period, preserving zero values and the reserved byte', async () => {
+        const current = scheduleResponse([buildScheduleReadRequests()[27]]);
+        current.entries[0].value = Buffer.from([7, 4, 0, 0xab, 15, 0]);
+        const updates = await writeScheduleField(
+            'schedule.sunday.p4.endMinute',
+            0,
+            () => Promise.resolve(current),
+            request => {
+                expect(request).to.deep.equal({ parameter: 0x0077, value: Buffer.from([7, 4, 0, 0xab, 0, 0]) });
+                return Promise.resolve(
+                    parsePacket(
+                        buildPacket('001800354353530B', '1111', SikuFunction.Response, buildWritePayload([request])),
+                    ),
+                );
+            },
+        );
+        expect(current.entries[0].value[4]).to.equal(15);
+        expect(updates.map(update => update.value)).to.deep.equal([0, 0, 0]);
     });
 
-    it('exposes schedule state metadata for subscriptions and snapshot loading', () => {
+    it('exposes schedule state metadata for subscriptions and period selection', () => {
         expect(isScheduleStateId('schedule.sunday.p4.endHour')).to.equal(true);
         expect(isScheduleStateId('control.power')).to.equal(false);
         expect(getScheduleStateDefinition('schedule.sunday.p4.endHour')).to.include({
@@ -128,11 +184,6 @@ describe('SIKU schedule helpers', () => {
             periodNumber: 4,
             field: 'endHour',
         });
-        expect(getScheduleSnapshotStateIds('schedule.sunday.p4.endHour')).to.deep.equal([
-            'schedule.sunday.p4.speed',
-            'schedule.sunday.p4.endHour',
-            'schedule.sunday.p4.endMinute',
-        ]);
         expect(getScheduleStateDefinition('schedule.sunday.p4.endHour')?.common).to.include({
             role: 'level',
             write: true,
@@ -143,58 +194,40 @@ describe('SIKU schedule helpers', () => {
         });
     });
 
-    it('rejects incomplete or invalid schedule snapshots early', () => {
-        expect(() =>
-            buildScheduleWriteRequest('schedule.tuesday.p1.speed', {
-                'schedule.tuesday.p1.speed': 4,
-                'schedule.tuesday.p1.endHour': 8,
-                'schedule.tuesday.p1.endMinute': 0,
-            }),
-        ).to.throw('Schedule speed must be an integer between 0 and 3');
-
-        expect(() =>
-            buildScheduleWriteRequest('schedule.tuesday.p1.speed', {
-                'schedule.tuesday.p1.speed': 2,
-                'schedule.tuesday.p1.endHour': 24,
-                'schedule.tuesday.p1.endMinute': 0,
-            }),
-        ).to.throw('Schedule end hour must be an integer between 0 and 23');
+    it('rejects invalid changes before reading or writing a period', async () => {
+        const unexpected = (): never => fail('unexpected device operation');
+        for (const [field, value] of [
+            ['speed', 4],
+            ['speed', -1],
+            ['endHour', 24],
+            ['endMinute', 60],
+            ['endMinute', 1.5],
+            ['endHour', null],
+        ] as const) {
+            await rejects(
+                writeScheduleField(`schedule.tuesday.p1.${field}`, value, unexpected, unexpected),
+                /must be an integer/,
+            );
+        }
     });
 
-    it('rejects schedule writes that would reuse an unconfirmed sibling value', () => {
-        expect(() =>
-            buildScheduleWriteRequestFromSnapshot('schedule.monday.p1.endMinute', 30, [
-                { relativeId: 'schedule.monday.p1.speed', value: 3, acknowledged: false },
-                { relativeId: 'schedule.monday.p1.endHour', value: 8, acknowledged: true },
-                { relativeId: 'schedule.monday.p1.endMinute', value: 15, acknowledged: false },
-            ]),
-        ).to.throw('Schedule snapshot state schedule.monday.p1.speed is not acknowledged');
-
-        expect(
-            buildScheduleWriteRequestFromSnapshot('schedule.monday.p1.endMinute', 30, [
-                { relativeId: 'schedule.monday.p1.speed', value: 3, acknowledged: true },
-                { relativeId: 'schedule.monday.p1.endHour', value: 8, acknowledged: true },
-                { relativeId: 'schedule.monday.p1.endMinute', value: 15, acknowledged: false },
-            ]),
-        ).to.deep.equal({
-            parameter: 0x0077,
-            value: Buffer.from([0x01, 0x01, 0x03, 0x00, 0x1e, 0x08]),
-        });
-
-        expect(
-            buildScheduleWriteRequestFromSnapshot('schedule.monday.p1.endMinute', 30, [
-                {
-                    relativeId: 'schedule.monday.p1.speed',
-                    value: 2,
-                    acknowledged: false,
-                    pending: true,
-                },
-                { relativeId: 'schedule.monday.p1.endHour', value: 9, acknowledged: true },
-                { relativeId: 'schedule.monday.p1.endMinute', value: 15, acknowledged: false },
-            ]),
-        ).to.deep.equal({
-            parameter: 0x0077,
-            value: Buffer.from([0x01, 0x01, 0x02, 0x00, 0x1e, 0x09]),
-        });
+    it('never sends a write after a timeout, invalid sibling or ambiguous period response', async () => {
+        const state = 'schedule.monday.p1.speed';
+        const unexpected = (): never => fail('unexpected write');
+        const invalid = scheduleResponse([buildScheduleReadRequests()[0]]);
+        invalid.entries[0].value[5] = 24;
+        const ambiguous = scheduleResponse(buildScheduleReadRequests().slice(0, 2));
+        await rejects(
+            writeScheduleField(state, 2, () => Promise.reject(new Error('timeout')), unexpected),
+            /timeout/,
+        );
+        await rejects(
+            writeScheduleField(state, 2, () => Promise.resolve(invalid), unexpected),
+            /Schedule end hour/,
+        );
+        await rejects(
+            writeScheduleField(state, 2, () => Promise.resolve(ambiguous), unexpected),
+            /Unexpected/,
+        );
     });
 });
