@@ -204,7 +204,7 @@ Older changelog entries are available in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
 MIT License
 
-Copyright (c) 2026 Christian Maaß <christian@maass.it>
+Copyright (c) 2026-2027 Christian Maaß <christian@maass.it>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
